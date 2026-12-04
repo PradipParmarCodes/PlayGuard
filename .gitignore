@@ -1,0 +1,17 @@
+.env
+backend/.env
+frontend/.env.local
+.vercel/
+.next/
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+.next/
+node_modules/
+dist/
+.DS_Store
+uploads/
+reports/
+.secrets/
+backend/.secrets/

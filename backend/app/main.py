@@ -1,0 +1,1468 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
+import json
+import re
+import sys
+import threading
+import zipfile
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session, joinedload
+
+from app.alerts import (
+    detect_audit_changes,
+    detect_vitals_changes,
+    dispatch_direct_notifications,
+    snapshot_from_orm_audit,
+    snapshot_from_orm_vitals,
+)
+from app.apk_auditor import compute_verdict_and_score, inspect_apk_file
+from app.config import settings
+from app.database import SessionLocal, ensure_schema, get_db
+from app.auth import (
+    auth_middleware,
+    can_access_app,
+    create_access_token,
+    ensure_bootstrap_admin,
+    get_current_user,
+    hash_password,
+    require_app_access,
+    require_master,
+    require_risk_manager,
+    verify_password,
+)
+from app.models import (
+    AppAlert,
+    AppDailyMetric,
+    Application,
+    AppVitalsSnapshot,
+    NotificationSettings,
+    PlayConsoleConnection,
+    PlayPolicyAudit,
+    User,
+    UserApplication,
+)
+from app.play_console import (
+    PlayConsoleApiError,
+    PlayConsoleConfigError,
+    fetch_app_vitals,
+    fetch_full_store_listing,
+    probe_play_console_app_state,
+    read_configured_metadata,
+    reply_to_review,
+    update_store_listing_and_commit,
+    verify_and_list_apps,
+    verify_play_console_app_and_policy,
+)
+from app.play_reports import (
+    build_dashboard_report,
+    generate_report_csv,
+    normalize_bucket_id,
+    parse_play_console_csv_bytes,
+    sync_gcs_bucket_reports,
+    sync_reporting_timeseries_to_db,
+    upsert_daily_metrics,
+)
+from app.schemas import (
+    AppAlertRead,
+    ApplicationCreate,
+    ApplicationRead,
+    AuthUserRead,
+    CsvUploadResponse,
+    DashboardReportsRead,
+    GcsBucketConfigRead,
+    GcsBucketConfigUpdate,
+    NotificationSettingsRead,
+    NotificationSettingsUpdate,
+    LoginRequest,
+    LoginResponse,
+    PlayConsoleAppInfo,
+    PlayConsoleStatusRead,
+    PlayConsoleVerifyResponse,
+    ReportsSyncResponse,
+    ReviewReplyRequest,
+    ReviewReplyResponse,
+    StoreListingEditorRead,
+    StoreListingUpdateRequest,
+    UserCreateRequest,
+    UserUpdateRequest,
+    WatchRunResponse,
+)
+
+_WATCH_LOCK = threading.Lock()
+
+
+def _get_or_create_play_state(db: Session) -> PlayConsoleConnection:
+    state = db.get(PlayConsoleConnection, 1)
+    if state is None:
+        state = PlayConsoleConnection(id=1, verified=False, discovered_app_count=0)
+        db.add(state)
+        db.flush()
+    return state
+
+
+def _get_or_create_notification_settings(db: Session) -> NotificationSettings:
+    cfg = db.get(NotificationSettings, 1)
+    if cfg is None:
+        cfg = NotificationSettings(id=1)
+        db.add(cfg)
+        db.flush()
+    return cfg
+
+
+def _create_alert_row(
+    db: Session,
+    alert_data: dict,
+    app_id: int | None,
+    now: datetime,
+) -> AppAlert:
+    row = AppAlert(
+        application_id=app_id,
+        package_name=alert_data["package_name"],
+        app_name=alert_data["app_name"],
+        risk_level=alert_data["risk_level"],
+        color=alert_data["color"],
+        change_type=alert_data["change_type"],
+        title=alert_data["title"],
+        message=alert_data["message"],
+        details_json=json.dumps(alert_data.get("details") or []),
+        risk_score=int(alert_data.get("risk_score") or 0),
+        score_delta=int(alert_data.get("score_delta") or 0),
+        is_read=False,
+        created_at=now,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _format_api_error_detail(exc: PlayConsoleApiError) -> str:
+    if exc.remediation_hint:
+        return f"{exc.message} {exc.remediation_hint}"
+    return exc.message
+
+
+def _upsert_discovered_apps(
+    db: Session, raw_apps: list[dict[str, str | None]], now: datetime
+) -> list[AppAlert]:
+    """Keep local application inventory aligned with Play Console apps and alert on new developer apps."""
+    existing_count = db.scalar(select(func.count(Application.id))) or 0
+    new_alerts: list[AppAlert] = []
+    for item in raw_apps:
+        pkg = item["package_name"]
+        if not pkg:
+            continue
+        existing = db.scalar(select(Application).where(Application.package_name == pkg))
+        if existing is None:
+            app_row = Application(
+                package_name=pkg,
+                display_name=item.get("display_name"),
+                source="google_play",
+                status="play_verified",
+                play_resource_name=item.get("name"),
+                play_verified_at=now,
+            )
+            db.add(app_row)
+            db.flush()
+            if existing_count > 0:
+                app_label = app_row.display_name or pkg
+                new_alerts.append(
+                    _create_alert_row(
+                        db,
+                        {
+                            "package_name": pkg,
+                            "app_name": app_label,
+                            "risk_level": "medium",
+                            "color": "amber",
+                            "change_type": "new_app",
+                            "title": f"New Play Console app detected: {app_label}",
+                            "message": f"Developer added {pkg} on Google Play Console. Policy & APK check queued.",
+                            "details": [f"Package: {pkg}"],
+                            "risk_score": 0,
+                            "score_delta": 0,
+                        },
+                        app_row.id,
+                        now,
+                    )
+                )
+        else:
+            if item.get("display_name"):
+                existing.display_name = item["display_name"]
+            existing.source = "google_play"
+            existing.play_resource_name = item.get("name")
+            existing.play_verified_at = now
+            if existing.status == "not_scanned":
+                existing.status = "play_verified"
+    return new_alerts
+
+
+def _verify_and_persist_state(db: Session) -> PlayConsoleVerifyResponse:
+    """Verify live Play Console access using the fixed JSON key and auto-load discovered apps."""
+    path, _, metadata = read_configured_metadata()
+    state = _get_or_create_play_state(db)
+    cfg = _get_or_create_notification_settings(db)
+    now = datetime.now(timezone.utc)
+
+    if path is None or metadata is None:
+        state.client_email = None
+        state.project_id = None
+        state.verified = False
+        state.discovered_app_count = 0
+        state.status_message = "No fixed Google Cloud service account JSON file is configured."
+        db.commit()
+        return PlayConsoleVerifyResponse(
+            configured=False,
+            verified=False,
+            message=state.status_message,
+            remediation_hint="Set GOOGLE_PLAY_SERVICE_ACCOUNT_FILE in backend/.env to your service account JSON path.",
+        )
+
+    state.client_email = metadata["client_email"]
+    state.project_id = metadata["project_id"]
+
+    try:
+        result = verify_and_list_apps()
+    except PlayConsoleApiError as exc:
+        state.verified = False
+        state.last_verified_at = now
+        state.discovered_app_count = 0
+        state.status_message = _format_api_error_detail(exc)
+        db.commit()
+        return PlayConsoleVerifyResponse(
+            configured=True,
+            verified=False,
+            key_file_name=path.name,
+            client_email=metadata["client_email"],
+            project_id=metadata["project_id"],
+            discovered_app_count=0,
+            apps=[],
+            message=exc.message,
+            remediation_hint=exc.remediation_hint,
+        )
+
+    raw_apps = result["apps"]
+    new_alerts = _upsert_discovered_apps(db, raw_apps, now)
+    state.verified = True
+    state.last_verified_at = now
+    state.discovered_app_count = len(raw_apps)
+    state.status_message = result["message"]
+    db.commit()
+    if new_alerts:
+        dispatch_direct_notifications(new_alerts, cfg)
+
+    return PlayConsoleVerifyResponse(
+        configured=True,
+        verified=True,
+        key_file_name=path.name,
+        client_email=result["client_email"],
+        project_id=result["project_id"],
+        discovered_app_count=len(raw_apps),
+        apps=[PlayConsoleAppInfo(**item) for item in raw_apps],
+        message=result["message"],
+    )
+
+
+def _persist_policy_audit(
+    db: Session,
+    app_row: Application,
+    report: dict,
+    now: datetime,
+    cfg: NotificationSettings | None = None,
+) -> AppAlert | None:
+    cfg = cfg or _get_or_create_notification_settings(db)
+    prev_snapshot = snapshot_from_orm_audit(app_row.latest_policy_audit)
+
+    audit = app_row.latest_policy_audit
+    if audit is None:
+        audit = PlayPolicyAudit(application_id=app_row.id)
+        db.add(audit)
+        app_row.latest_policy_audit = audit
+
+    audit.audited_version_code = report["audited_version_code"]
+    audit.apk_inspected = bool(report["apk_inspected"])
+    audit.verdict = report["verdict"]
+    audit.risk_score = report["risk_score"]
+    audit.critical_count = report["critical_count"]
+    audit.high_count = report["high_count"]
+    audit.medium_count = report["medium_count"]
+    audit.low_count = report["low_count"]
+    audit.tracks_json = json.dumps(report["tracks"])
+    audit.listing_json = json.dumps(report["listing_summary"])
+    audit.summary_json = json.dumps(report["summary"])
+    audit.findings_json = json.dumps(report["findings"])
+    audit.publisher_note = report["publisher_note"]
+    audit.audited_at = now
+
+    app_row.play_verified_at = now
+    app_row.status = f"policy_{report['verdict'].lower()}"
+
+    alert_data = detect_audit_changes(
+        prev_snapshot,
+        report,
+        app_name=app_row.display_name or app_row.package_name,
+        package_name=app_row.package_name,
+        notify_on_small_changes=cfg.notify_on_small_changes,
+    )
+    if alert_data is not None:
+        return _create_alert_row(db, alert_data, app_row.id, now)
+    return None
+
+
+def _run_smart_policy_probe(app_row: Application) -> dict:
+    """Refresh Play Console policy/listing/country state, downloading APK only when needed."""
+    prev_audit = app_row.latest_policy_audit
+    if prev_audit is None or not prev_audit.apk_inspected:
+        return verify_play_console_app_and_policy(app_row.package_name)
+
+    prev_findings = json.loads(prev_audit.findings_json) if prev_audit.findings_json else []
+    binary_findings = [
+        f
+        for f in prev_findings
+        if not str(f.get("rule_id") or "").startswith(("PERM_", "LISTING_", "POLICY_", "TRACK_"))
+    ]
+    prev_summary = json.loads(prev_audit.summary_json) if prev_audit.summary_json else {}
+    report = probe_play_console_app_state(
+        app_row.package_name,
+        preserved_binary_findings=binary_findings,
+        preserved_summary=prev_summary,
+        preserved_note=prev_audit.publisher_note,
+    )
+    if report.get("audited_version_code") != prev_audit.audited_version_code:
+        return verify_play_console_app_and_policy(app_row.package_name)
+    return report
+
+
+def _run_watch_cycle_sync() -> WatchRunResponse:
+    """Run one lightweight Play Console change-detection cycle (downloads APK only if build changed)."""
+    now = datetime.now(timezone.utc)
+    if not _WATCH_LOCK.acquire(blocking=False):
+        return WatchRunResponse(
+            checked_apps=0,
+            changes_detected=0,
+            alerts_created=[],
+            checked_at=now,
+            summary="A watch check is already in progress.",
+        )
+    db = SessionLocal()
+    try:
+        cfg = _get_or_create_notification_settings(db)
+        created_alerts: list[AppAlert] = []
+        verify_res = _verify_and_persist_state(db)
+        if not verify_res.verified:
+            cfg.last_watch_at = now
+            cfg.last_watch_summary = verify_res.message
+            db.commit()
+            return WatchRunResponse(
+                checked_apps=0,
+                changes_detected=0,
+                alerts_created=[],
+                checked_at=now,
+                summary=verify_res.message,
+            )
+
+        apps_list = _list_applications(db)
+        checked = 0
+        for app_row in apps_list:
+            if app_row.source != "google_play":
+                continue
+            checked += 1
+            try:
+                report = _run_smart_policy_probe(app_row)
+                alert = _persist_policy_audit(db, app_row, report, now, cfg)
+                if alert is not None:
+                    created_alerts.append(alert)
+            except (PlayConsoleConfigError, PlayConsoleApiError):
+                continue
+
+            try:
+                vitals = fetch_app_vitals(app_row.package_name)
+                v_alert = _persist_vitals(db, app_row, vitals, now, cfg)
+                if v_alert is not None:
+                    created_alerts.append(v_alert)
+            except (PlayConsoleConfigError, PlayConsoleApiError):
+                pass
+
+        cfg.last_watch_at = now
+        cfg.last_watch_summary = (
+            f"Checked {checked} app(s): {len(created_alerts)} change alert(s)."
+            if created_alerts
+            else f"Checked {checked} app(s): no new changes."
+        )
+        db.commit()
+        if created_alerts:
+            dispatch_direct_notifications(created_alerts, cfg)
+        return WatchRunResponse(
+            checked_apps=checked,
+            changes_detected=len(created_alerts),
+            alerts_created=[AppAlertRead.from_orm_alert(a) for a in created_alerts],
+            checked_at=now,
+            summary=cfg.last_watch_summary,
+        )
+    finally:
+        db.close()
+        _WATCH_LOCK.release()
+
+
+async def _auto_watch_loop() -> None:
+    """Periodically check Google Play Console for any change and emit direct notifications."""
+    await asyncio.sleep(8)
+    while True:
+        interval = 60
+        enabled = True
+        db = SessionLocal()
+        try:
+            cfg = _get_or_create_notification_settings(db)
+            enabled = bool(cfg.auto_watch_enabled)
+            interval = max(15, int(cfg.watch_interval_seconds or 60))
+            db.commit()
+        except Exception:
+            pass
+        finally:
+            db.close()
+
+        if enabled:
+            with suppress(Exception):
+                await asyncio.to_thread(_run_watch_cycle_sync)
+
+        await asyncio.sleep(interval)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize schema, verify fixed Play Console key, and start automatic change watcher."""
+    ensure_schema()
+    db = SessionLocal()
+    try:
+        ensure_bootstrap_admin(db)
+        path, _, _ = read_configured_metadata()
+        if path is not None:
+            _verify_and_persist_state(db)
+    except (PlayConsoleConfigError, PlayConsoleApiError):
+        pass
+    finally:
+        db.close()
+
+    watcher_task: asyncio.Task | None = None
+    if settings.enable_auto_watch and "unittest" not in sys.modules:
+        watcher_task = asyncio.create_task(_auto_watch_loop())
+    try:
+        yield
+    finally:
+        if watcher_task is not None:
+            watcher_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher_task
+
+
+app = FastAPI(
+    title="PlayGuard API",
+    version="0.4.0",
+    description="PlayGuard API: fixed-key Play Console verification, Android vitals, and Play Store policy/release auditing.",
+    lifespan=lifespan,
+)
+
+app.middleware("http")(auth_middleware)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+        "http://localhost:3002",
+        "http://127.0.0.1:3002",
+        "http://localhost:3003",
+        "http://127.0.0.1:3003",
+        "http://localhost:3004",
+        "http://127.0.0.1:3004",
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _list_applications(db: Session, user: User | None = None) -> list[Application]:
+    stmt = (
+        select(Application)
+        .options(
+            joinedload(Application.latest_vitals),
+            joinedload(Application.latest_policy_audit),
+        )
+        .order_by(Application.created_at.desc())
+    )
+    if user is not None and user.role != "master_admin":
+        stmt = stmt.where(
+            Application.id.in_(
+                select(UserApplication.application_id).where(UserApplication.user_id == user.id)
+            )
+        )
+    return list(db.scalars(stmt).unique().all())
+
+
+def _get_application_with_details(
+    db: Session, app_id: int, user: User | None = None
+) -> Application | None:
+    stmt = (
+        select(Application)
+        .options(
+            joinedload(Application.latest_vitals),
+            joinedload(Application.latest_policy_audit),
+        )
+        .where(Application.id == app_id)
+    )
+    if user is not None and user.role != "master_admin":
+        stmt = stmt.where(
+            Application.id.in_(
+                select(UserApplication.application_id).where(UserApplication.user_id == user.id)
+            )
+        )
+    return db.scalar(stmt)
+
+
+def _auth_user_read(db: Session, user: User) -> AuthUserRead:
+    app_ids = list(
+        db.scalars(
+            select(UserApplication.application_id).where(UserApplication.user_id == user.id)
+        ).all()
+    )
+    return AuthUserRead(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        role=user.role,
+        is_active=user.is_active,
+        application_ids=app_ids,
+    )
+
+
+@app.post("/api/v1/auth/login", response_model=LoginResponse)
+def login(payload: LoginRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.username == payload.username.strip().lower()))
+    if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    return LoginResponse(access_token=create_access_token(user), user=_auth_user_read(db, user))
+
+
+@app.get("/api/v1/auth/me", response_model=AuthUserRead)
+def current_user_profile(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return _auth_user_read(db, current_user)
+
+
+@app.get("/api/v1/admin/users", response_model=list[AuthUserRead])
+def list_client_users(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_master(current_user)
+    rows = list(db.scalars(select(User).order_by(User.created_at.asc())).all())
+    return [_auth_user_read(db, row) for row in rows]
+
+
+@app.post("/api/v1/admin/users", response_model=AuthUserRead, status_code=201)
+def create_client_user(
+    payload: UserCreateRequest,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_master(current_user)
+    username = payload.username.strip().lower()
+    if db.scalar(select(User).where(User.username == username)) is not None:
+        raise HTTPException(status_code=409, detail="Username already exists.")
+    app_ids = sorted(set(payload.application_ids))
+    if app_ids:
+        found = set(db.scalars(select(Application.id).where(Application.id.in_(app_ids))).all())
+        missing = sorted(set(app_ids) - found)
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Unknown application IDs: {missing}")
+    user = User(
+        username=username,
+        display_name=payload.display_name.strip(),
+        password_hash=hash_password(payload.password),
+        role=payload.role,
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+    for app_id in app_ids:
+        db.add(UserApplication(user_id=user.id, application_id=app_id))
+    db.commit()
+    db.refresh(user)
+    return _auth_user_read(db, user)
+
+
+@app.put("/api/v1/admin/users/{user_id}", response_model=AuthUserRead)
+def update_client_user(
+    user_id: int,
+    payload: UserUpdateRequest,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_master(current_user)
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if payload.display_name is not None:
+        user.display_name = payload.display_name.strip()
+    if payload.password is not None:
+        user.password_hash = hash_password(payload.password)
+    if payload.role is not None:
+        user.role = payload.role
+    if payload.is_active is not None:
+        user.is_active = payload.is_active
+    if payload.application_ids is not None:
+        app_ids = sorted(set(payload.application_ids))
+        found = set(db.scalars(select(Application.id).where(Application.id.in_(app_ids))).all()) if app_ids else set()
+        missing = sorted(set(app_ids) - found)
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Unknown application IDs: {missing}")
+        db.execute(delete(UserApplication).where(UserApplication.user_id == user.id))
+        for app_id in app_ids:
+            db.add(UserApplication(user_id=user.id, application_id=app_id))
+    db.commit()
+    db.refresh(user)
+    return _auth_user_read(db, user)
+
+
+@app.get("/health")
+def health():
+    """Report service health."""
+    return {"status": "ok", "service": "playguard-api"}
+
+
+@app.get("/api/v1/apps", response_model=list[ApplicationRead])
+def list_apps(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return all Play Console / registered apps with latest vitals and policy audit."""
+    return _list_applications(db, current_user)
+
+
+@app.post("/api/v1/apps", response_model=ApplicationRead, status_code=201)
+def create_app(
+    payload: ApplicationCreate,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Manually register an Android application package name."""
+    require_master(current_user)
+    existing = db.scalar(select(Application).where(Application.package_name == payload.package_name))
+    if existing:
+        raise HTTPException(status_code=409, detail="This package name is already registered.")
+    item = Application(
+        package_name=payload.package_name,
+        display_name=payload.display_name,
+        notes=payload.notes,
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.post("/api/v1/apps/upload-build", response_model=ApplicationRead, status_code=201)
+async def create_app_from_build(
+    package_name: str = Form(...),
+    display_name: str | None = Form(default=None),
+    file: UploadFile = File(...),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Register an app and run a local static pre-launch scan on an APK.
+
+    This intentionally does not publish to Google Play. The uploaded build is
+    inspected in a temporary file and removed after the scan so customer APKs
+    are not retained by default.
+    """
+    require_master(current_user)
+    normalized_package = package_name.strip()
+    if not normalized_package or not re.fullmatch(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+", normalized_package):
+        raise HTTPException(status_code=422, detail="Enter a valid Android package ID, for example com.example.app.")
+    if not file.filename or Path(file.filename).suffix.lower() != ".apk":
+        raise HTTPException(status_code=415, detail="Upload a release APK for the pre-launch scan. AAB publishing is not enabled in this local module yet.")
+    if db.scalar(select(Application).where(Application.package_name == normalized_package)) is not None:
+        raise HTTPException(status_code=409, detail="This package name is already registered.")
+
+    max_upload_bytes = 350 * 1024 * 1024
+    total_bytes = 0
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(prefix=f"playguard-{uuid4().hex}-", suffix=".apk", delete=False) as temp_file:
+            temp_path = Path(temp_file.name)
+            while chunk := await file.read(1024 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > max_upload_bytes:
+                    raise HTTPException(status_code=413, detail="APK exceeds the 350 MB inspection limit.")
+                temp_file.write(chunk)
+        apk_report = inspect_apk_file(temp_path, expected_package=normalized_package)
+    except HTTPException:
+        raise
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise HTTPException(status_code=400, detail=f"Could not inspect this APK: {exc}") from exc
+    finally:
+        await file.close()
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+    findings = list(apk_report.get("findings") or [])
+    verdict, risk_score, counts = compute_verdict_and_score(findings)
+    manifest = apk_report.get("manifest") or {}
+    app_label = (display_name or "").strip() or normalized_package
+    now = datetime.now(timezone.utc)
+    item = Application(
+        package_name=normalized_package,
+        display_name=app_label,
+        source="uploaded_build",
+        status=f"policy_{verdict.lower()}",
+        notes=f"Pre-launch APK scan completed for {file.filename} ({total_bytes // 1024} KB). The build was not retained.",
+    )
+    db.add(item)
+    db.flush()
+    audit = PlayPolicyAudit(
+        application_id=item.id,
+        audited_version_code=str(manifest.get("version_code")) if manifest.get("version_code") is not None else None,
+        apk_inspected=True,
+        verdict=verdict,
+        risk_score=risk_score,
+        critical_count=counts["CRITICAL"],
+        high_count=counts["HIGH"],
+        medium_count=counts["MEDIUM"],
+        low_count=counts["LOW"],
+        tracks_json=json.dumps([]),
+        listing_json=json.dumps({"title": app_label, "languages": [], "public_store": {"public_live": False}}),
+        summary_json=json.dumps({
+            "version_name": manifest.get("version_name"),
+            "min_sdk": manifest.get("min_sdk"),
+            "target_sdk": manifest.get("target_sdk"),
+            "permissions": manifest.get("permissions") or [],
+            "sensitive_permissions": [],
+            "abis": apk_report.get("abis") or [],
+            "certificates": apk_report.get("certificates") or [],
+            "detected_sdks": apk_report.get("detected_sdks") or [],
+            "reviews": [],
+            "compliance_clues": {},
+        }),
+        findings_json=json.dumps(findings),
+        publisher_note="Local APK pre-launch scan only. Run Play Console verification separately for listing, countries, tracks, and vitals.",
+        audited_at=now,
+    )
+    db.add(audit)
+    db.commit()
+    return _get_application_with_details(db, item.id, current_user)
+
+
+@app.delete("/api/v1/apps/{app_id}", status_code=204)
+def delete_app(
+    app_id: int,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Remove an application from the local inventory."""
+    require_master(current_user)
+    item = db.get(Application, app_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    db.delete(item)
+    db.commit()
+
+
+@app.get("/api/v1/play-console/status", response_model=PlayConsoleStatusRead)
+def play_console_status(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return non-secret fixed Play Console configuration and verification state."""
+    try:
+        path, key_source, metadata = read_configured_metadata()
+    except PlayConsoleConfigError as exc:
+        return PlayConsoleStatusRead(
+            configured=False,
+            key_source="invalid",
+            verified=False,
+            status_message=str(exc),
+        )
+
+    if current_user is not None and current_user.role != "master_admin":
+        state = db.get(PlayConsoleConnection, 1)
+        return PlayConsoleStatusRead(
+            configured=path is not None,
+            key_source="managed",
+            verified=bool(state.verified) if state else False,
+            discovered_app_count=state.discovered_app_count if state else 0,
+            status_message="Play Console is managed by your account administrator.",
+        )
+
+    if path is None or metadata is None:
+        return PlayConsoleStatusRead(
+            configured=False,
+            key_source="none",
+            verified=False,
+            status_message="No fixed Google Cloud service account JSON file configured.",
+        )
+
+    state = db.get(PlayConsoleConnection, 1)
+    email_matches = state is not None and state.client_email == metadata["client_email"]
+    if not email_matches:
+        _verify_and_persist_state(db)
+        state = db.get(PlayConsoleConnection, 1)
+
+    return PlayConsoleStatusRead(
+        configured=True,
+        key_source=key_source,
+        key_file_name=path.name,
+        client_email=metadata["client_email"],
+        project_id=metadata["project_id"],
+        verified=bool(state.verified) if state else False,
+        last_verified_at=state.last_verified_at if state else None,
+        discovered_app_count=state.discovered_app_count if state else 0,
+        status_message=state.status_message if state else None,
+    )
+
+
+@app.post("/api/v1/play-console/verify", response_model=PlayConsoleVerifyResponse)
+def verify_play_console(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Check Play Console for any newly added apps and re-verify fixed JSON key access."""
+    require_master(current_user)
+    try:
+        return _verify_and_persist_state(db)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _persist_vitals(
+    db: Session,
+    app_row: Application,
+    vitals: dict,
+    now: datetime,
+    cfg: NotificationSettings | None = None,
+) -> AppAlert | None:
+    cfg = cfg or _get_or_create_notification_settings(db)
+    prev_snapshot = snapshot_from_orm_vitals(app_row.latest_vitals)
+
+    snapshot = app_row.latest_vitals
+    if snapshot is None:
+        snapshot = AppVitalsSnapshot(application_id=app_row.id)
+        db.add(snapshot)
+
+    snapshot.crash_rate = vitals["crash_rate"]
+    snapshot.crash_rate_7d = vitals["crash_rate_7d"]
+    snapshot.anr_rate = vitals["anr_rate"]
+    snapshot.anr_rate_7d = vitals["anr_rate_7d"]
+    snapshot.distinct_users = vitals["distinct_users"]
+    snapshot.open_error_issues = vitals["open_error_issues"]
+    snapshot.latest_freshness_date = vitals["latest_freshness_date"]
+    snapshot.error_issues_json = json.dumps(vitals["error_issues"])
+    snapshot.note = vitals["note"]
+    snapshot.fetched_at = now
+
+    app_row.play_verified_at = now
+    if app_row.latest_policy_audit is None:
+        has_metrics = any(
+            val is not None
+            for val in (vitals["crash_rate"], vitals["crash_rate_7d"], vitals["anr_rate"], vitals["anr_rate_7d"])
+        )
+        app_row.status = "vitals_synced" if (has_metrics or vitals["open_error_issues"] > 0) else "no_vitals_yet"
+
+    curr_risk = app_row.latest_policy_audit.risk_score if app_row.latest_policy_audit else 0
+    alert_data = detect_vitals_changes(
+        prev_snapshot,
+        vitals,
+        app_name=app_row.display_name or app_row.package_name,
+        package_name=app_row.package_name,
+        current_risk_score=curr_risk,
+        notify_on_small_changes=cfg.notify_on_small_changes,
+    )
+    if alert_data is not None:
+        return _create_alert_row(db, alert_data, app_row.id, now)
+    return None
+
+
+@app.post("/api/v1/apps/{app_id}/vitals", response_model=ApplicationRead)
+def refresh_app_vitals(
+    app_id: int,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Fetch read-only Crash/ANR vitals and top error issues for a registered app."""
+    require_app_access(db, current_user, app_id)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+
+    try:
+        vitals = fetch_app_vitals(app_row.package_name)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+
+    cfg = _get_or_create_notification_settings(db)
+    alert = _persist_vitals(db, app_row, vitals, datetime.now(timezone.utc), cfg)
+    db.commit()
+    if alert is not None:
+        dispatch_direct_notifications([alert], cfg)
+    return _get_application_with_details(db, app_id)
+
+
+@app.post("/api/v1/apps/{app_id}/verify-policy", response_model=ApplicationRead)
+def verify_app_policy(
+    app_id: int,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Verify Play Console release tracks, store listing, and uploaded bundle APK against Play policies."""
+    require_risk_manager(current_user)
+    require_app_access(db, current_user, app_id)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+
+    try:
+        report = verify_play_console_app_and_policy(app_row.package_name)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+
+    cfg = _get_or_create_notification_settings(db)
+    alert = _persist_policy_audit(db, app_row, report, datetime.now(timezone.utc), cfg)
+    db.commit()
+    if alert is not None:
+        dispatch_direct_notifications([alert], cfg)
+    return _get_application_with_details(db, app_id)
+
+
+@app.post("/api/v1/apps/{app_id}/full-check", response_model=ApplicationRead)
+def full_check_app(
+    app_id: int,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Run both Play Console policy/release/APK verification and Android vitals in one click."""
+    require_risk_manager(current_user)
+    require_app_access(db, current_user, app_id)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+
+    now = datetime.now(timezone.utc)
+    cfg = _get_or_create_notification_settings(db)
+    alerts_to_send: list[AppAlert] = []
+    try:
+        report = verify_play_console_app_and_policy(app_row.package_name)
+        p_alert = _persist_policy_audit(db, app_row, report, now, cfg)
+        if p_alert is not None:
+            alerts_to_send.append(p_alert)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+
+    try:
+        vitals = fetch_app_vitals(app_row.package_name)
+        v_alert = _persist_vitals(db, app_row, vitals, now, cfg)
+        if v_alert is not None:
+            alerts_to_send.append(v_alert)
+    except PlayConsoleApiError:
+        pass
+
+    db.commit()
+    if alerts_to_send:
+        dispatch_direct_notifications(alerts_to_send, cfg)
+    return _get_application_with_details(db, app_id)
+
+
+@app.get("/api/v1/alerts", response_model=list[AppAlertRead])
+def list_alerts(
+    after_id: int | None = Query(default=None),
+    risk_level: str | None = Query(default=None),
+    unread_only: bool = Query(default=False),
+    limit: int = Query(default=60, ge=1, le=200),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return risk-color-coded change notifications ordered newest first (or ascending when polling after_id)."""
+    stmt = select(AppAlert)
+    if current_user is not None and current_user.role != "master_admin":
+        stmt = stmt.where(
+            AppAlert.application_id.in_(
+                select(UserApplication.application_id).where(UserApplication.user_id == current_user.id)
+            )
+        )
+    if after_id is not None:
+        stmt = stmt.where(AppAlert.id > after_id).order_by(AppAlert.id.asc())
+    else:
+        stmt = stmt.order_by(AppAlert.id.desc())
+    if risk_level:
+        stmt = stmt.where(AppAlert.risk_level == risk_level)
+    if unread_only:
+        stmt = stmt.where(AppAlert.is_read.is_(False))
+    rows = list(db.scalars(stmt.limit(limit)).all())
+    return [AppAlertRead.from_orm_alert(r) for r in rows]
+
+
+@app.post("/api/v1/alerts/{alert_id}/read", response_model=AppAlertRead)
+def mark_alert_read(
+    alert_id: int,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark a single notification as read."""
+    row = db.get(AppAlert, alert_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+    if row.application_id is not None:
+        require_app_access(db, current_user, row.application_id)
+    row.is_read = True
+    db.commit()
+    return AppAlertRead.from_orm_alert(row)
+
+
+@app.post("/api/v1/alerts/read-all")
+def mark_all_alerts_read(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark all unread notifications as read."""
+    stmt = select(AppAlert).where(AppAlert.is_read.is_(False))
+    if current_user is not None and current_user.role != "master_admin":
+        stmt = stmt.where(
+            AppAlert.application_id.in_(
+                select(UserApplication.application_id).where(UserApplication.user_id == current_user.id)
+            )
+        )
+    rows = list(db.scalars(stmt).all())
+    for row in rows:
+        row.is_read = True
+    db.commit()
+    return {"marked_read": len(rows)}
+
+
+@app.delete("/api/v1/alerts", status_code=204)
+def clear_alerts(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete all stored alert notifications."""
+    require_master(current_user)
+    db.execute(delete(AppAlert))
+    db.commit()
+
+
+@app.post("/api/v1/alerts/test", response_model=list[AppAlertRead])
+def send_test_alerts(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Emit sample risk-color-coded alerts (Red, Amber, Blue, Green) for instant testing."""
+    require_master(current_user)
+    now = datetime.now(timezone.utc)
+    cfg = _get_or_create_notification_settings(db)
+    samples = [
+        {
+            "package_name": "com.example.demo",
+            "app_name": "Test High Risk Alert",
+            "risk_level": "high",
+            "color": "red",
+            "change_type": "test_alert",
+            "title": "Sample High Risk: Restricted permission or payment blocker",
+            "message": "Red alert preview — triggers on critical/high risk spikes (score 50+ or +20 jump).",
+            "details": ["Risk Score changed: 30 → 65 (+35)"],
+            "risk_score": 65,
+            "score_delta": 35,
+        },
+        {
+            "package_name": "com.example.demo",
+            "app_name": "Test Medium Risk Alert",
+            "risk_level": "medium",
+            "color": "amber",
+            "change_type": "test_alert",
+            "title": "Sample Medium Risk: New build / country adjustment needed",
+            "message": "Amber alert preview — triggers on medium risks (score 15–49) or new app/build uploads.",
+            "details": ["New build versionCode: 4 → 5"],
+            "risk_score": 25,
+            "score_delta": 5,
+        },
+        {
+            "package_name": "com.example.demo",
+            "app_name": "Test Small Change Alert",
+            "risk_level": "low",
+            "color": "blue",
+            "change_type": "test_alert",
+            "title": "Sample Small Change: Short description or review updated",
+            "message": "Blue alert preview — triggers when any small Play Store text/review change is detected.",
+            "details": ["Short description updated"],
+            "risk_score": 3,
+            "score_delta": 0,
+        },
+        {
+            "package_name": "com.example.demo",
+            "app_name": "Test Safe Alert",
+            "risk_level": "safe",
+            "color": "green",
+            "change_type": "test_alert",
+            "title": "Sample Safe: Risk score dropped after removing restricted countries",
+            "message": "Green alert preview — triggers when issues are resolved and risk drops.",
+            "details": ["Risk Score changed: 40 → 0 (-40)"],
+            "risk_score": 0,
+            "score_delta": -40,
+        },
+    ]
+    rows = [_create_alert_row(db, item, None, now) for item in samples]
+    db.commit()
+    dispatch_direct_notifications([rows[0]], cfg)
+    return [AppAlertRead.from_orm_alert(r) for r in rows]
+
+
+@app.get("/api/v1/notification-settings", response_model=NotificationSettingsRead)
+def get_notification_settings(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return auto-watch and direct notification settings."""
+    cfg = _get_or_create_notification_settings(db)
+    db.commit()
+    return cfg
+
+
+@app.put("/api/v1/notification-settings", response_model=NotificationSettingsRead)
+def update_notification_settings(
+    payload: NotificationSettingsUpdate,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Update auto-watch interval, small-change sensitivity, macOS desktop alerts, or webhook URL."""
+    require_master(current_user)
+    cfg = _get_or_create_notification_settings(db)
+    if payload.auto_watch_enabled is not None:
+        cfg.auto_watch_enabled = payload.auto_watch_enabled
+    if payload.watch_interval_seconds is not None:
+        cfg.watch_interval_seconds = payload.watch_interval_seconds
+    if payload.notify_on_small_changes is not None:
+        cfg.notify_on_small_changes = payload.notify_on_small_changes
+    if payload.mac_desktop_alerts is not None:
+        cfg.mac_desktop_alerts = payload.mac_desktop_alerts
+    if payload.webhook_url is not None:
+        cfg.webhook_url = payload.webhook_url.strip() or None
+    db.commit()
+    db.refresh(cfg)
+    return cfg
+
+
+@app.post("/api/v1/watch/run-now", response_model=WatchRunResponse)
+def run_watch_now(current_user: User | None = Depends(get_current_user)):
+    """Immediately check Google Play Console for any change (builds, listing, countries, vitals)."""
+    require_master(current_user)
+    return _run_watch_cycle_sync()
+
+
+@app.get("/api/v1/apps/{app_id}/store-listing", response_model=StoreListingEditorRead)
+def get_app_store_listing(
+    app_id: int,
+    language: str | None = Query(default=None),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Fetch full untruncated Play Console store listing and contact info for direct editing."""
+    require_app_access(db, current_user, app_id)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    try:
+        return fetch_full_store_listing(app_row.package_name, language=language)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+
+
+@app.put("/api/v1/apps/{app_id}/store-listing", response_model=ApplicationRead)
+def update_app_store_listing(
+    app_id: int,
+    payload: StoreListingUpdateRequest,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Update localized Play Console listing / support details directly, then re-evaluate risk."""
+    require_master(current_user)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+
+    now = datetime.now(timezone.utc)
+    cfg = _get_or_create_notification_settings(db)
+    try:
+        update_store_listing_and_commit(
+            app_row.package_name,
+            language=payload.language,
+            title=payload.title,
+            short_description=payload.short_description,
+            full_description=payload.full_description,
+            contact_email=payload.contact_email,
+            contact_website=payload.contact_website,
+            changes_not_sent_for_review=payload.changes_not_sent_for_review,
+        )
+        report = _run_smart_policy_probe(app_row)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+
+    alert = _persist_policy_audit(db, app_row, report, now, cfg)
+    db.commit()
+    if alert is not None:
+        dispatch_direct_notifications([alert], cfg)
+    return _get_application_with_details(db, app_id)
+
+
+@app.get("/api/v1/reports/dashboard", response_model=DashboardReportsRead)
+def get_reports_dashboard(
+    days: int = Query(default=30, ge=7, le=90),
+    package_name: str | None = Query(default=None),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return Downloads, Active Users, New Users, Uninstalls, Country stats, and Growth insights."""
+    apps = _list_applications(db, current_user)
+    cfg = _get_or_create_notification_settings(db)
+    existing_count = db.scalar(select(func.count(AppDailyMetric.id))) or 0
+    if existing_count == 0 and apps:
+        try:
+            path, _, _ = read_configured_metadata()
+            if path is not None:
+                added = sync_reporting_timeseries_to_db(db, apps, days=days)
+                if added > 0:
+                    db.commit()
+        except Exception:
+            db.rollback()
+    db.commit()
+    return build_dashboard_report(db, apps, cfg, days=days, package_name=package_name or None)
+
+
+@app.post("/api/v1/reports/sync", response_model=ReportsSyncResponse)
+def sync_reports_now(
+    days: int = Query(default=30, ge=7, le=90),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Refresh 30d Reporting API series, public Store install tiers/icons, and GCS bulk reports if configured."""
+    require_master(current_user)
+    apps = _list_applications(db, current_user)
+    cfg = _get_or_create_notification_settings(db)
+    now = datetime.now(timezone.utc)
+
+    reporting_rows = 0
+    try:
+        reporting_rows = sync_reporting_timeseries_to_db(db, apps, days=days)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+
+    # Refresh public Store badges / icons / ratings alongside analytics sync.
+    for app_row in apps:
+        try:
+            report = _run_smart_policy_probe(app_row)
+            _persist_policy_audit(db, app_row, report, now, cfg)
+        except Exception:
+            pass
+
+    gcs_files = 0
+    gcs_rows = 0
+    if cfg.gcs_bucket_id:
+        try:
+            gcs_res = sync_gcs_bucket_reports(db, apps, cfg.gcs_bucket_id, months_back=3)
+            gcs_files = gcs_res["files_synced"]
+            gcs_rows = gcs_res["rows_saved"]
+            cfg.gcs_last_synced_at = now
+            cfg.gcs_sync_status = f"Synced {gcs_files} CSV report file(s) ({gcs_rows} rows) from {cfg.gcs_bucket_id}."
+        except PlayConsoleApiError as exc:
+            cfg.gcs_sync_status = _format_api_error_detail(exc)
+
+    db.commit()
+    msg = f"Synced {reporting_rows} Reporting API rows across {len(apps)} app(s)"
+    if cfg.gcs_bucket_id:
+        msg += f" + {gcs_files} GCS CSV file(s)."
+    else:
+        msg += "."
+    return ReportsSyncResponse(
+        reporting_rows_synced=reporting_rows,
+        gcs_files_synced=gcs_files,
+        gcs_rows_saved=gcs_rows,
+        message=msg,
+    )
+
+
+@app.put("/api/v1/reports/gcs-config", response_model=GcsBucketConfigRead)
+def update_gcs_bucket_config(
+    payload: GcsBucketConfigUpdate,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Save or clear Play Console GCS Bulk Reports Bucket ID (pubsite_prod_rev_...) and optionally sync."""
+    require_master(current_user)
+    cfg = _get_or_create_notification_settings(db)
+    raw_id = (payload.bucket_id or "").strip()
+    if not raw_id:
+        cfg.gcs_bucket_id = None
+        cfg.gcs_last_synced_at = None
+        cfg.gcs_sync_status = None
+        db.commit()
+        return GcsBucketConfigRead(bucket_id=None, configured=False)
+
+    try:
+        bucket_id = normalize_bucket_id(raw_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cfg.gcs_bucket_id = bucket_id
+    now = datetime.now(timezone.utc)
+    if payload.sync_now:
+        apps = _list_applications(db)
+        try:
+            gcs_res = sync_gcs_bucket_reports(db, apps, bucket_id, months_back=3)
+            cfg.gcs_last_synced_at = now
+            cfg.gcs_sync_status = (
+                f"Connected & synced {gcs_res['files_synced']} CSV file(s) ({gcs_res['rows_saved']} rows)."
+            )
+        except PlayConsoleConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PlayConsoleApiError as exc:
+            cfg.gcs_sync_status = _format_api_error_detail(exc)
+            db.commit()
+            raise HTTPException(
+                status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+                detail=_format_api_error_detail(exc),
+            ) from exc
+
+    db.commit()
+    return GcsBucketConfigRead(
+        bucket_id=cfg.gcs_bucket_id,
+        configured=bool(cfg.gcs_bucket_id),
+        last_synced_at=cfg.gcs_last_synced_at,
+        last_sync_status=cfg.gcs_sync_status,
+    )
+
+
+@app.post("/api/v1/reports/upload-csv", response_model=CsvUploadResponse)
+async def upload_play_console_csv(
+    file: UploadFile = File(...),
+    package_name: str | None = Form(default=None),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Import a Play Console Statistics CSV (overview or country breakdown, UTF-16 or UTF-8)."""
+    require_master(current_user)
+    raw_bytes = await file.read()
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="CSV file exceeds the 10 MB upload limit.")
+
+    try:
+        report_kind, parsed_rows, _ = parse_play_console_csv_bytes(raw_bytes, fallback_package=package_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    apps = _list_applications(db)
+    apps_by_pkg = {a.package_name: a for a in apps}
+    imported = upsert_daily_metrics(db, apps_by_pkg, parsed_rows, source="csv_upload")
+    db.commit()
+    pkgs = sorted({row["package_name"] for row in parsed_rows})
+    return CsvUploadResponse(
+        report_kind=report_kind,
+        rows_imported=imported,
+        packages=pkgs,
+        message=f"Imported {imported} {report_kind} metric row(s) for {', '.join(pkgs)}.",
+    )
+
+
+@app.get("/api/v1/reports/export.csv")
+def export_reports_csv(
+    days: int = Query(default=30, ge=7, le=90),
+    package_name: str | None = Query(default=None),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Export Downloads, Active Users, New Users, and Crash/ANR Summary as a downloadable CSV."""
+    apps = _list_applications(db, current_user)
+    cfg = _get_or_create_notification_settings(db)
+    report = build_dashboard_report(db, apps, cfg, days=days, package_name=package_name or None)
+    csv_body = generate_report_csv(report)
+    filename = f"playguard-report-{package_name or 'all-apps'}-{days}d.csv"
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/v1/apps/{app_id}/reviews/{review_id}/reply", response_model=ReviewReplyResponse)
+def reply_to_app_review(
+    app_id: int,
+    review_id: str,
+    payload: ReviewReplyRequest,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Reply directly to a Google Play user review using androidpublisher reviews:reply."""
+    require_master(current_user)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+
+    try:
+        res = reply_to_review(app_row.package_name, review_id, payload.reply_text)
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+
+    # Update cached developer_reply in latest_policy_audit summary if present.
+    if app_row.latest_policy_audit and app_row.latest_policy_audit.summary_json:
+        try:
+            summary_obj = json.loads(app_row.latest_policy_audit.summary_json)
+            for rev in summary_obj.get("reviews") or []:
+                if isinstance(rev, dict) and rev.get("review_id") == review_id:
+                    rev["developer_reply"] = res["reply_text"]
+            app_row.latest_policy_audit.summary_json = json.dumps(summary_obj)
+            db.commit()
+        except ValueError:
+            pass
+
+    return ReviewReplyResponse(**res)

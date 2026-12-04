@@ -1,0 +1,20 @@
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    database_url: str = "postgresql+psycopg://playguard:change-this-local-password@localhost:5432/playguard"
+    google_play_service_account_file: str | None = None
+    secrets_dir: str = str(BACKEND_DIR / ".secrets")
+    enable_auto_watch: bool = True
+    enable_mac_desktop_notify: bool = True
+    auth_secret: str = "change-this-playguard-auth-secret"
+    bootstrap_admin_username: str = "admin"
+    bootstrap_admin_password: str | None = None
+
+    model_config = SettingsConfigDict(env_file=str(BACKEND_DIR / ".env"), extra="ignore")
+
+
+settings = Settings()
