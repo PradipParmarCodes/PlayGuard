@@ -37,6 +37,9 @@ class BillingProfileUpdate(BaseModel):
     client_name: str | None = Field(default=None, max_length=255)
     live_date: date | None = None
     weekly_amount: float | None = Field(default=None, ge=0)
+    first_live_paid_amount: float | None = Field(default=None, ge=0)
+    first_live_paid: bool = False
+    first_live_paid_on: date | None = None
     currency: str = Field(default="USD", min_length=3, max_length=8)
     notes: str | None = None
 
@@ -71,6 +74,9 @@ class BillingRecordRead(BaseModel):
     client_name: str | None = None
     live_date: date | None = None
     weekly_amount: float | None = None
+    first_live_paid_amount: float | None = None
+    first_live_paid: bool = False
+    first_live_paid_on: date | None = None
     currency: str = "USD"
     notes: str | None = None
     current_week_start: date
@@ -79,6 +85,16 @@ class BillingRecordRead(BaseModel):
     current_week_paid_on: date | None = None
     current_week_note: str | None = None
     recent_payments: list[BillingPaymentRead] = Field(default_factory=list)
+
+
+class BillingSummaryRead(BaseModel):
+    app_count: int = 0
+    paid_this_week_count: int = 0
+    unpaid_this_week_count: int = 0
+    weekly_paid_total: float = 0
+    weekly_unpaid_total: float = 0
+    first_live_paid_count: int = 0
+    first_live_paid_total: float = 0
 
 
 class UserCreateRequest(BaseModel):

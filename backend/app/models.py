@@ -53,6 +53,9 @@ class ClientBillingProfile(Base):
     client_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     live_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     weekly_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    first_live_paid_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    first_live_paid: Mapped[bool] = mapped_column(Boolean, default=False)
+    first_live_paid_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

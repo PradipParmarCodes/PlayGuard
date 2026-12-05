@@ -48,6 +48,9 @@ def ensure_schema() -> None:
                     conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_bucket_id VARCHAR(160)"))
                     conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_last_synced_at TIMESTAMPTZ"))
                     conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_sync_status TEXT"))
+                    conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN IF NOT EXISTS first_live_paid_amount FLOAT"))
+                    conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN IF NOT EXISTS first_live_paid BOOLEAN NOT NULL DEFAULT FALSE"))
+                    conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN IF NOT EXISTS first_live_paid_on DATE"))
         finally:
             if engine.dialect.name == "postgresql":
                 conn.execute(text("SELECT pg_advisory_unlock(381947205)"))

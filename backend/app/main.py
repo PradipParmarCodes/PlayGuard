@@ -81,6 +81,7 @@ from app.schemas import (
     BillingPaymentUpdate,
     BillingProfileUpdate,
     BillingRecordRead,
+    BillingSummaryRead,
     CsvUploadResponse,
     DashboardReportsRead,
     GcsBucketConfigRead,
@@ -532,6 +533,9 @@ def _billing_record(
         client_name=profile.client_name if profile else None,
         live_date=profile.live_date if profile else None,
         weekly_amount=profile.weekly_amount if profile else None,
+        first_live_paid_amount=profile.first_live_paid_amount if profile else None,
+        first_live_paid=bool(profile and profile.first_live_paid),
+        first_live_paid_on=profile.first_live_paid_on if profile else None,
         currency=profile.currency if profile else "USD",
         notes=profile.notes if profile else None,
         current_week_start=week_start,
@@ -696,7 +700,9 @@ def list_billing(
     db: Session = Depends(get_db),
 ):
     """Return client billing notes and the current week's payment status."""
-    applications = _list_applications(db, current_user)
+    # Billing is for apps entered by the PlayGuard administrator, not the
+    # automatically discovered Play Console inventory.
+    applications = [app for app in _list_applications(db, current_user) if app.source != "google_play"]
     profiles = list(
         db.scalars(
             select(ClientBillingProfile).options(joinedload(ClientBillingProfile.payments))
@@ -705,6 +711,27 @@ def list_billing(
     profiles_by_app = {profile.application_id: profile for profile in profiles}
     week_start = _current_week_start()
     return [_billing_record(app, profiles_by_app.get(app.id), week_start) for app in applications]
+
+
+@app.get("/api/v1/billing/summary", response_model=BillingSummaryRead)
+def billing_summary(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return separate weekly and first-live payment totals for manually added apps."""
+    records = list_billing(current_user, db)
+    paid_week = [item for item in records if item.current_week_paid]
+    unpaid_week = [item for item in records if not item.current_week_paid]
+    first_paid = [item for item in records if item.first_live_paid]
+    return BillingSummaryRead(
+        app_count=len(records),
+        paid_this_week_count=len(paid_week),
+        unpaid_this_week_count=len(unpaid_week),
+        weekly_paid_total=sum(item.current_week_amount for item in paid_week),
+        weekly_unpaid_total=sum(item.weekly_amount or 0 for item in unpaid_week),
+        first_live_paid_count=len(first_paid),
+        first_live_paid_total=sum(item.first_live_paid_amount or 0 for item in first_paid),
+    )
 
 
 @app.put("/api/v1/billing/apps/{app_id}", response_model=BillingRecordRead)
@@ -728,6 +755,9 @@ def update_billing_profile(
     profile.client_name = payload.client_name.strip() if payload.client_name else None
     profile.live_date = payload.live_date
     profile.weekly_amount = payload.weekly_amount
+    profile.first_live_paid_amount = payload.first_live_paid_amount
+    profile.first_live_paid = payload.first_live_paid
+    profile.first_live_paid_on = payload.first_live_paid_on if payload.first_live_paid else None
     profile.currency = payload.currency.strip().upper()
     profile.notes = payload.notes.strip() if payload.notes else None
     db.commit()

@@ -177,6 +177,9 @@ type BillingRecord = {
   client_name: string | null;
   live_date: string | null;
   weekly_amount: number | null;
+  first_live_paid_amount: number | null;
+  first_live_paid: boolean;
+  first_live_paid_on: string | null;
   currency: string;
   notes: string | null;
   current_week_start: string;
@@ -185,6 +188,16 @@ type BillingRecord = {
   current_week_paid_on: string | null;
   current_week_note: string | null;
   recent_payments: BillingPayment[];
+};
+
+type BillingSummary = {
+  app_count: number;
+  paid_this_week_count: number;
+  unpaid_this_week_count: number;
+  weekly_paid_total: number;
+  weekly_unpaid_total: number;
+  first_live_paid_count: number;
+  first_live_paid_total: number;
 };
 
 type PlayConsoleStatus = {
@@ -535,10 +548,12 @@ export default function Home() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [billingRecords, setBillingRecords] = useState<BillingRecord[]>([]);
+  const [billingSummary, setBillingSummary] = useState<BillingSummary | null>(null);
   const [billingDrafts, setBillingDrafts] = useState<Record<number, {
     client_name: string;
     live_date: string;
     weekly_amount: string;
+    first_live_paid_amount: string;
     currency: string;
     notes: string;
   }>>({});
@@ -638,8 +653,12 @@ export default function Home() {
   }
 
   async function loadBilling() {
-    const records = await apiFetchJson<BillingRecord[]>("/api/v1/billing");
+    const [records, summary] = await Promise.all([
+      apiFetchJson<BillingRecord[]>("/api/v1/billing"),
+      apiFetchJson<BillingSummary>("/api/v1/billing/summary"),
+    ]);
     setBillingRecords(records);
+    setBillingSummary(summary);
     setBillingDrafts((previous) => {
       const next = { ...previous };
       for (const record of records) {
@@ -651,6 +670,11 @@ export default function Home() {
               ? ""
               : String(record.weekly_amount)
           ),
+          first_live_paid_amount: next[record.application_id]?.first_live_paid_amount ?? (
+            record.first_live_paid_amount === null || record.first_live_paid_amount === undefined
+              ? ""
+              : String(record.first_live_paid_amount)
+          ),
           currency: next[record.application_id]?.currency ?? record.currency ?? "USD",
           notes: next[record.application_id]?.notes ?? record.notes ?? "",
         };
@@ -661,7 +685,7 @@ export default function Home() {
 
   function updateBillingDraft(
     applicationId: number,
-    field: "client_name" | "live_date" | "weekly_amount" | "currency" | "notes",
+    field: "client_name" | "live_date" | "weekly_amount" | "first_live_paid_amount" | "currency" | "notes",
     value: string,
   ) {
     setBillingDrafts((previous) => ({
@@ -670,6 +694,7 @@ export default function Home() {
         client_name: previous[applicationId]?.client_name ?? "",
         live_date: previous[applicationId]?.live_date ?? "",
         weekly_amount: previous[applicationId]?.weekly_amount ?? "",
+        first_live_paid_amount: previous[applicationId]?.first_live_paid_amount ?? "",
         currency: previous[applicationId]?.currency ?? "USD",
         notes: previous[applicationId]?.notes ?? "",
         [field]: value,
@@ -690,6 +715,9 @@ export default function Home() {
           client_name: draft.client_name.trim() || null,
           live_date: draft.live_date || null,
           weekly_amount: draft.weekly_amount === "" ? null : Number(draft.weekly_amount),
+          first_live_paid_amount: draft.first_live_paid_amount === "" ? null : Number(draft.first_live_paid_amount),
+          first_live_paid: record.first_live_paid,
+          first_live_paid_on: record.first_live_paid_on,
           currency: draft.currency.trim().toUpperCase() || "USD",
           notes: draft.notes.trim() || null,
         }),
@@ -698,6 +726,33 @@ export default function Home() {
       setNotice({ kind: "success", title: `Billing notes saved for ${record.app_name || record.package_name}` });
     } catch (e) {
       setNotice({ kind: "error", title: "Could not save billing notes", detail: e instanceof Error ? e.message : "Unknown error" });
+    } finally {
+      setBillingSavingId(null);
+    }
+  }
+
+  async function handleToggleFirstLivePayment(record: BillingRecord) {
+    if (currentUser?.role !== "master_admin") return;
+    const draft = billingDrafts[record.application_id];
+    setBillingSavingId(record.application_id);
+    try {
+      await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${record.application_id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: draft?.client_name.trim() || record.client_name || null,
+          live_date: draft?.live_date || record.live_date || null,
+          weekly_amount: draft?.weekly_amount === "" ? null : Number(draft?.weekly_amount ?? record.weekly_amount ?? 0),
+          first_live_paid_amount: draft?.first_live_paid_amount === "" ? null : Number(draft?.first_live_paid_amount ?? record.first_live_paid_amount ?? 0),
+          first_live_paid: !record.first_live_paid,
+          first_live_paid_on: !record.first_live_paid ? new Date().toISOString().slice(0, 10) : null,
+          currency: draft?.currency.trim().toUpperCase() || record.currency || "USD",
+          notes: draft?.notes.trim() || record.notes || null,
+        }),
+      });
+      await loadBilling();
+    } catch (e) {
+      setNotice({ kind: "error", title: "Could not update first live payment", detail: e instanceof Error ? e.message : "Unknown error" });
     } finally {
       setBillingSavingId(null);
     }
@@ -2687,10 +2742,19 @@ export default function Home() {
             <div className="panelHead">
               <div>
                 <h3>Client billing notes</h3>
-                <p>Store each app's live date, weekly fee, payment notes, and whether this week is paid.</p>
+                <p>Only manually added or uploaded apps appear here. Track first-live fees and weekly payments separately.</p>
               </div>
               <span className="billingWeekBadge">Week of {billingRecords[0]?.current_week_start ?? "—"}</span>
             </div>
+
+            {billingSummary && (
+              <div className="billingSummaryGrid">
+                <div className="billingSummaryCard"><small>Apps in billing</small><strong>{billingSummary.app_count}</strong></div>
+                <div className="billingSummaryCard paidSummary"><small>Paid this week</small><strong>{billingSummary.paid_this_week_count} · {billingRecords[0]?.currency || "USD"} {billingSummary.weekly_paid_total.toFixed(2)}</strong></div>
+                <div className="billingSummaryCard dueSummary"><small>Unpaid this week</small><strong>{billingSummary.unpaid_this_week_count} · {billingRecords[0]?.currency || "USD"} {billingSummary.weekly_unpaid_total.toFixed(2)}</strong></div>
+                <div className="billingSummaryCard liveSummary"><small>First live paid</small><strong>{billingSummary.first_live_paid_count} · {billingRecords[0]?.currency || "USD"} {billingSummary.first_live_paid_total.toFixed(2)}</strong></div>
+              </div>
+            )}
 
             {billingRecords.length === 0 ? (
               <div className="empty">No apps are available for billing notes yet. Add or detect an app first.</div>
@@ -2701,6 +2765,7 @@ export default function Home() {
                     client_name: record.client_name ?? "",
                     live_date: record.live_date ?? "",
                     weekly_amount: record.weekly_amount == null ? "" : String(record.weekly_amount),
+                    first_live_paid_amount: record.first_live_paid_amount == null ? "" : String(record.first_live_paid_amount),
                     currency: record.currency || "USD",
                     notes: record.notes ?? "",
                   };
@@ -2723,6 +2788,7 @@ export default function Home() {
                         <label>Client name<input className="input" value={draft.client_name} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "client_name", e.target.value)} placeholder="Client or company" /></label>
                         <label>Live date<input className="input" type="date" value={draft.live_date} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "live_date", e.target.value)} /></label>
                         <label>Weekly amount<input className="input" type="number" min="0" step="0.01" value={draft.weekly_amount} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "weekly_amount", e.target.value)} placeholder="0.00" /></label>
+                        <label>First live paid<input className="input" type="number" min="0" step="0.01" value={draft.first_live_paid_amount} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "first_live_paid_amount", e.target.value)} placeholder="0.00" /></label>
                         <label>Currency<input className="input" maxLength={8} value={draft.currency} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "currency", e.target.value)} placeholder="USD" /></label>
                       </div>
 
@@ -2734,6 +2800,9 @@ export default function Home() {
                         </button>
                         <button type="button" className={`btn btnSm ${record.current_week_paid ? "btnGhost" : "btnPrimary"}`} disabled={currentUser.role !== "master_admin" || billingPaymentId === record.application_id} onClick={() => void handleTogglePayment(record)}>
                           {billingPaymentId === record.application_id ? "Updating…" : record.current_week_paid ? "Mark unpaid" : "Mark paid"}
+                        </button>
+                        <button type="button" className={`btn btnSm ${record.first_live_paid ? "btnGhost" : "btnSecondary"}`} disabled={currentUser.role !== "master_admin" || billingSavingId === record.application_id} onClick={() => void handleToggleFirstLivePayment(record)}>
+                          {record.first_live_paid ? "First live paid ✓" : "Mark first live paid"}
                         </button>
                       </div>
 
