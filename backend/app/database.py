@@ -29,17 +29,26 @@ def get_db():
 
 
 def ensure_schema() -> None:
-    """Create missing tables and migrate columns once per database startup transaction."""
-    with engine.begin() as conn:
+    """Create missing tables once without blocking concurrent Vercel workers."""
+    with engine.connect() as conn:
         if engine.dialect.name == "postgresql":
-            # Vercel can cold-start several Python workers at once. Serialize
-            # schema creation so concurrent create_all/ALTER TABLE calls cannot
-            # deadlock each other on PostgreSQL relation locks.
-            conn.execute(text("SELECT pg_advisory_xact_lock(381947205)"))
-        Base.metadata.create_all(bind=conn)
-        if engine.dialect.name == "postgresql":
-            conn.execute(text("ALTER TABLE applications ADD COLUMN IF NOT EXISTS play_resource_name VARCHAR(255)"))
-            conn.execute(text("ALTER TABLE applications ADD COLUMN IF NOT EXISTS play_verified_at TIMESTAMPTZ"))
-            conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_bucket_id VARCHAR(160)"))
-            conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_last_synced_at TIMESTAMPTZ"))
-            conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_sync_status TEXT"))
+            # Vercel can cold-start several workers at once. A non-blocking
+            # session advisory lock lets one worker migrate while others serve
+            # requests against the already-created schema.
+            acquired = bool(conn.scalar(text("SELECT pg_try_advisory_lock(381947205)")))
+            conn.commit()
+            if not acquired:
+                return
+        try:
+            with conn.begin():
+                Base.metadata.create_all(bind=conn)
+                if engine.dialect.name == "postgresql":
+                    conn.execute(text("ALTER TABLE applications ADD COLUMN IF NOT EXISTS play_resource_name VARCHAR(255)"))
+                    conn.execute(text("ALTER TABLE applications ADD COLUMN IF NOT EXISTS play_verified_at TIMESTAMPTZ"))
+                    conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_bucket_id VARCHAR(160)"))
+                    conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_last_synced_at TIMESTAMPTZ"))
+                    conn.execute(text("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS gcs_sync_status TEXT"))
+        finally:
+            if engine.dialect.name == "postgresql":
+                conn.execute(text("SELECT pg_advisory_unlock(381947205)"))
+                conn.commit()
