@@ -2,7 +2,16 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from app.config import settings
 
-engine = create_engine(settings.database_url, pool_pre_ping=True)
+
+def _sqlalchemy_database_url(raw_url: str) -> str:
+    """Use the psycopg v3 driver for provider URLs that omit an explicit driver."""
+    if raw_url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + raw_url.removeprefix("postgresql://")
+    if raw_url.startswith("postgres://"):
+        return "postgresql+psycopg://" + raw_url.removeprefix("postgres://")
+    return raw_url
+
+engine = create_engine(_sqlalchemy_database_url(settings.database_url), pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
