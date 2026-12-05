@@ -447,11 +447,6 @@ async def lifespan(_app: FastAPI):
     db = SessionLocal()
     try:
         ensure_bootstrap_admin(db)
-        path, _, _ = read_configured_metadata()
-        if path is not None:
-            _verify_and_persist_state(db)
-    except (PlayConsoleConfigError, PlayConsoleApiError):
-        pass
     finally:
         db.close()
 
