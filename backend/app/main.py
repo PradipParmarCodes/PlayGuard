@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import re
 import sys
@@ -43,6 +43,8 @@ from app.models import (
     AppDailyMetric,
     Application,
     AppVitalsSnapshot,
+    ClientBillingProfile,
+    ClientPayment,
     NotificationSettings,
     PlayConsoleConnection,
     PlayPolicyAudit,
@@ -75,6 +77,10 @@ from app.schemas import (
     ApplicationCreate,
     ApplicationRead,
     AuthUserRead,
+    BillingPaymentRead,
+    BillingPaymentUpdate,
+    BillingProfileUpdate,
+    BillingRecordRead,
     CsvUploadResponse,
     DashboardReportsRead,
     GcsBucketConfigRead,
@@ -511,6 +517,40 @@ def _list_applications(db: Session, user: User | None = None) -> list[Applicatio
     return list(db.scalars(stmt).unique().all())
 
 
+def _current_week_start() -> date:
+    today = datetime.now(timezone.utc).date()
+    return today - timedelta(days=today.weekday())
+
+
+def _billing_record(
+    application: Application,
+    profile: ClientBillingProfile | None,
+    week_start: date,
+) -> BillingRecordRead:
+    payments = list(profile.payments) if profile is not None else []
+    current_payment = next((item for item in payments if item.week_start == week_start), None)
+    return BillingRecordRead(
+        application_id=application.id,
+        package_name=application.package_name,
+        app_name=application.display_name,
+        configured=profile is not None,
+        client_name=profile.client_name if profile else None,
+        live_date=profile.live_date if profile else None,
+        weekly_amount=profile.weekly_amount if profile else None,
+        currency=profile.currency if profile else "USD",
+        notes=profile.notes if profile else None,
+        current_week_start=week_start,
+        current_week_paid=bool(current_payment and current_payment.paid),
+        current_week_amount=current_payment.amount if current_payment else 0,
+        current_week_paid_on=current_payment.paid_on if current_payment else None,
+        current_week_note=current_payment.note if current_payment else None,
+        recent_payments=[
+            BillingPaymentRead.model_validate(item)
+            for item in payments[:8]
+        ],
+    )
+
+
 def _get_application_with_details(
     db: Session, app_id: int, user: User | None = None
 ) -> Application | None:
@@ -653,6 +693,95 @@ def list_apps(
 ):
     """Return all Play Console / registered apps with latest vitals and policy audit."""
     return _list_applications(db, current_user)
+
+
+@app.get("/api/v1/billing", response_model=list[BillingRecordRead])
+def list_billing(
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return client billing notes and the current week's payment status."""
+    applications = _list_applications(db, current_user)
+    profiles = list(
+        db.scalars(
+            select(ClientBillingProfile).options(joinedload(ClientBillingProfile.payments))
+        ).unique().all()
+    )
+    profiles_by_app = {profile.application_id: profile for profile in profiles}
+    week_start = _current_week_start()
+    return [_billing_record(app, profiles_by_app.get(app.id), week_start) for app in applications]
+
+
+@app.put("/api/v1/billing/apps/{app_id}", response_model=BillingRecordRead)
+def update_billing_profile(
+    app_id: int,
+    payload: BillingProfileUpdate,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create or update the client note attached to an application."""
+    require_master(current_user)
+    application = db.get(Application, app_id)
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    profile = db.scalar(
+        select(ClientBillingProfile).where(ClientBillingProfile.application_id == app_id)
+    )
+    if profile is None:
+        profile = ClientBillingProfile(application_id=app_id)
+        db.add(profile)
+    profile.client_name = payload.client_name.strip() if payload.client_name else None
+    profile.live_date = payload.live_date
+    profile.weekly_amount = payload.weekly_amount
+    profile.currency = payload.currency.strip().upper()
+    profile.notes = payload.notes.strip() if payload.notes else None
+    db.commit()
+    db.refresh(profile)
+    return _billing_record(application, profile, _current_week_start())
+
+
+@app.put("/api/v1/billing/apps/{app_id}/payment", response_model=BillingRecordRead)
+def update_billing_payment(
+    app_id: int,
+    payload: BillingPaymentUpdate,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark a client's selected week paid or unpaid and keep the payment note."""
+    require_master(current_user)
+    application = db.get(Application, app_id)
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    profile = db.scalar(
+        select(ClientBillingProfile).where(ClientBillingProfile.application_id == app_id)
+    )
+    if profile is None:
+        profile = ClientBillingProfile(
+            application_id=app_id,
+            client_name=application.display_name,
+            currency="USD",
+        )
+        db.add(profile)
+        db.flush()
+    payment = db.scalar(
+        select(ClientPayment).where(
+            ClientPayment.billing_profile_id == profile.id,
+            ClientPayment.week_start == payload.week_start,
+        )
+    )
+    if payment is None:
+        payment = ClientPayment(
+            billing_profile_id=profile.id,
+            week_start=payload.week_start,
+        )
+        db.add(payment)
+    payment.amount = payload.amount
+    payment.paid = payload.paid
+    payment.paid_on = payload.paid_on if payload.paid else None
+    payment.note = payload.note.strip() if payload.note else None
+    db.commit()
+    db.refresh(profile)
+    return _billing_record(application, profile, _current_week_start())
 
 
 @app.post("/api/v1/apps", response_model=ApplicationRead, status_code=201)

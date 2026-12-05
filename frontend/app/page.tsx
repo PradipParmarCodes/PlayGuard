@@ -2,7 +2,7 @@
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
-type NavTab = "overview" | "analytics" | "apps" | "policy" | "releases" | "alerts" | "vitals" | "settings";
+type NavTab = "overview" | "analytics" | "apps" | "billing" | "policy" | "releases" | "alerts" | "vitals" | "settings";
 
 type ErrorIssueSummary = {
   type: string;
@@ -160,6 +160,32 @@ type CurrentUser = {
 };
 
 type AdminUser = CurrentUser;
+
+type BillingPayment = {
+  week_start: string;
+  amount: number;
+  paid: boolean;
+  paid_on: string | null;
+  note: string | null;
+};
+
+type BillingRecord = {
+  application_id: number;
+  package_name: string;
+  app_name: string | null;
+  configured: boolean;
+  client_name: string | null;
+  live_date: string | null;
+  weekly_amount: number | null;
+  currency: string;
+  notes: string | null;
+  current_week_start: string;
+  current_week_paid: boolean;
+  current_week_amount: number;
+  current_week_paid_on: string | null;
+  current_week_note: string | null;
+  recent_payments: BillingPayment[];
+};
 
 type PlayConsoleStatus = {
   configured: boolean;
@@ -508,6 +534,16 @@ export default function Home() {
   const [loginPassword, setLoginPassword] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
+  const [billingRecords, setBillingRecords] = useState<BillingRecord[]>([]);
+  const [billingDrafts, setBillingDrafts] = useState<Record<number, {
+    client_name: string;
+    live_date: string;
+    weekly_amount: string;
+    currency: string;
+    notes: string;
+  }>>({});
+  const [billingSavingId, setBillingSavingId] = useState<number | null>(null);
+  const [billingPaymentId, setBillingPaymentId] = useState<number | null>(null);
   const [newUserUsername, setNewUserUsername] = useState("");
   const [newUserDisplayName, setNewUserDisplayName] = useState("");
   const [newUserPassword, setNewUserPassword] = useState("");
@@ -598,6 +634,96 @@ export default function Home() {
       setAdminUsers(await apiFetchJson<AdminUser[]>("/api/v1/admin/users"));
     } catch (e) {
       setNotice({ kind: "error", title: "Could not load client users", detail: e instanceof Error ? e.message : "Unknown error" });
+    }
+  }
+
+  async function loadBilling() {
+    const records = await apiFetchJson<BillingRecord[]>("/api/v1/billing");
+    setBillingRecords(records);
+    setBillingDrafts((previous) => {
+      const next = { ...previous };
+      for (const record of records) {
+        next[record.application_id] = {
+          client_name: next[record.application_id]?.client_name ?? record.client_name ?? "",
+          live_date: next[record.application_id]?.live_date ?? record.live_date ?? "",
+          weekly_amount: next[record.application_id]?.weekly_amount ?? (
+            record.weekly_amount === null || record.weekly_amount === undefined
+              ? ""
+              : String(record.weekly_amount)
+          ),
+          currency: next[record.application_id]?.currency ?? record.currency ?? "USD",
+          notes: next[record.application_id]?.notes ?? record.notes ?? "",
+        };
+      }
+      return next;
+    });
+  }
+
+  function updateBillingDraft(
+    applicationId: number,
+    field: "client_name" | "live_date" | "weekly_amount" | "currency" | "notes",
+    value: string,
+  ) {
+    setBillingDrafts((previous) => ({
+      ...previous,
+      [applicationId]: {
+        client_name: previous[applicationId]?.client_name ?? "",
+        live_date: previous[applicationId]?.live_date ?? "",
+        weekly_amount: previous[applicationId]?.weekly_amount ?? "",
+        currency: previous[applicationId]?.currency ?? "USD",
+        notes: previous[applicationId]?.notes ?? "",
+        [field]: value,
+      },
+    }));
+  }
+
+  async function handleSaveBilling(record: BillingRecord) {
+    if (currentUser?.role !== "master_admin") return;
+    const draft = billingDrafts[record.application_id];
+    if (!draft) return;
+    setBillingSavingId(record.application_id);
+    try {
+      await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${record.application_id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: draft.client_name.trim() || null,
+          live_date: draft.live_date || null,
+          weekly_amount: draft.weekly_amount === "" ? null : Number(draft.weekly_amount),
+          currency: draft.currency.trim().toUpperCase() || "USD",
+          notes: draft.notes.trim() || null,
+        }),
+      });
+      await loadBilling();
+      setNotice({ kind: "success", title: `Billing notes saved for ${record.app_name || record.package_name}` });
+    } catch (e) {
+      setNotice({ kind: "error", title: "Could not save billing notes", detail: e instanceof Error ? e.message : "Unknown error" });
+    } finally {
+      setBillingSavingId(null);
+    }
+  }
+
+  async function handleTogglePayment(record: BillingRecord) {
+    if (currentUser?.role !== "master_admin") return;
+    const draft = billingDrafts[record.application_id];
+    setBillingPaymentId(record.application_id);
+    try {
+      await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${record.application_id}/payment`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          week_start: record.current_week_start,
+          amount: record.current_week_amount || Number(draft?.weekly_amount || record.weekly_amount || 0),
+          paid: !record.current_week_paid,
+          paid_on: !record.current_week_paid ? new Date().toISOString().slice(0, 10) : null,
+          note: record.current_week_note || null,
+        }),
+      });
+      await loadBilling();
+    } catch (e) {
+      setNotice({ kind: "error", title: "Could not update payment status", detail: e instanceof Error ? e.message : "Unknown error" });
+    } finally {
+      setBillingPaymentId(null);
     }
   }
 
@@ -808,6 +934,11 @@ export default function Home() {
   useEffect(() => {
     if (activeTab === "settings" && currentUser?.role === "master_admin") {
       void loadAdminUsers();
+    }
+    if (activeTab === "billing" && currentUser) {
+      void loadBilling().catch((e) => {
+        setNotice({ kind: "error", title: "Could not load billing notes", detail: e instanceof Error ? e.message : "Unknown error" });
+      });
     }
   }, [activeTab, currentUser]);
 
@@ -1354,6 +1485,7 @@ export default function Home() {
   const navItems: { id: NavTab; icon: string; label: string; badge?: string | number; badgeCls?: string }[] = [
     { id: "overview", icon: "⌂", label: "Command center" },
     { id: "apps", icon: "▣", label: "Apps & releases", badge: apps.length },
+    { id: "billing", icon: "₹", label: "Client billing" },
     {
       id: "settings",
       icon: "♙",
@@ -1381,6 +1513,10 @@ export default function Home() {
     apps: {
       title: "Apps & Releases",
       sub: "Scan releases, review evidence, and resolve blockers before publishing.",
+    },
+    billing: {
+      title: "Client Billing & Notes",
+      sub: "Track app live dates, weekly fees, payment status, and client notes.",
     },
     policy: {
       title: "What to Change (Get Out of Risk)",
@@ -2543,6 +2679,81 @@ export default function Home() {
                 Add App
               </button>
             </form>
+          </section>
+        )}
+
+        {activeTab === "billing" && (
+          <section className="panel billingPanel">
+            <div className="panelHead">
+              <div>
+                <h3>Client billing notes</h3>
+                <p>Store each app's live date, weekly fee, payment notes, and whether this week is paid.</p>
+              </div>
+              <span className="billingWeekBadge">Week of {billingRecords[0]?.current_week_start ?? "—"}</span>
+            </div>
+
+            {billingRecords.length === 0 ? (
+              <div className="empty">No apps are available for billing notes yet. Add or detect an app first.</div>
+            ) : (
+              <div className="billingGrid">
+                {billingRecords.map((record) => {
+                  const draft = billingDrafts[record.application_id] ?? {
+                    client_name: record.client_name ?? "",
+                    live_date: record.live_date ?? "",
+                    weekly_amount: record.weekly_amount == null ? "" : String(record.weekly_amount),
+                    currency: record.currency || "USD",
+                    notes: record.notes ?? "",
+                  };
+                  return (
+                    <article className="billingCard" key={record.application_id}>
+                      <div className="billingCardHead">
+                        <div>
+                          <span className="billingAppIcon">{(record.app_name || record.package_name).slice(0, 1).toUpperCase()}</span>
+                          <div>
+                            <h4>{record.app_name || record.package_name}</h4>
+                            <small>{record.package_name}</small>
+                          </div>
+                        </div>
+                        <span className={`billingStatus ${record.current_week_paid ? "paid" : "unpaid"}`}>
+                          {record.current_week_paid ? "✓ Paid this week" : "! Payment due"}
+                        </span>
+                      </div>
+
+                      <div className="billingFields">
+                        <label>Client name<input className="input" value={draft.client_name} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "client_name", e.target.value)} placeholder="Client or company" /></label>
+                        <label>Live date<input className="input" type="date" value={draft.live_date} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "live_date", e.target.value)} /></label>
+                        <label>Weekly amount<input className="input" type="number" min="0" step="0.01" value={draft.weekly_amount} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "weekly_amount", e.target.value)} placeholder="0.00" /></label>
+                        <label>Currency<input className="input" maxLength={8} value={draft.currency} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "currency", e.target.value)} placeholder="USD" /></label>
+                      </div>
+
+                      <label className="billingNotesField">Notes<textarea className="input" rows={3} value={draft.notes} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "notes", e.target.value)} placeholder="Client reminders, billing terms, contact notes..." /></label>
+
+                      <div className="billingActions">
+                        <button type="button" className="btn btnSecondary btnSm" disabled={currentUser.role !== "master_admin" || billingSavingId === record.application_id} onClick={() => void handleSaveBilling(record)}>
+                          {billingSavingId === record.application_id ? "Saving…" : "Save notes"}
+                        </button>
+                        <button type="button" className={`btn btnSm ${record.current_week_paid ? "btnGhost" : "btnPrimary"}`} disabled={currentUser.role !== "master_admin" || billingPaymentId === record.application_id} onClick={() => void handleTogglePayment(record)}>
+                          {billingPaymentId === record.application_id ? "Updating…" : record.current_week_paid ? "Mark unpaid" : "Mark paid"}
+                        </button>
+                      </div>
+
+                      <div className="billingHistory">
+                        <strong>Recent weeks</strong>
+                        {record.recent_payments.length === 0 ? (
+                          <span>No payment history yet.</span>
+                        ) : (
+                          record.recent_payments.slice(0, 4).map((payment) => (
+                            <span key={payment.week_start} className={payment.paid ? "historyPaid" : "historyUnpaid"}>
+                              {payment.week_start} · {payment.paid ? `${record.currency} ${payment.amount.toFixed(2)} paid` : "unpaid"}
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
           </section>
         )}
 

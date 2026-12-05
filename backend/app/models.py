@@ -33,6 +33,67 @@ class Application(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
+    billing_profile: Mapped["ClientBillingProfile | None"] = relationship(
+        "ClientBillingProfile",
+        back_populates="application",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+
+class ClientBillingProfile(Base):
+    """Client-facing billing notes and weekly amount for one tracked app."""
+
+    __tablename__ = "client_billing_profiles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    application_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("applications.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    client_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    live_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    weekly_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc)
+    )
+
+    application: Mapped[Application] = relationship("Application", back_populates="billing_profile")
+    payments: Mapped[list["ClientPayment"]] = relationship(
+        "ClientPayment",
+        back_populates="billing_profile",
+        cascade="all, delete-orphan",
+        order_by="ClientPayment.week_start.desc()",
+    )
+
+
+class ClientPayment(Base):
+    """One weekly payment check for a client app."""
+
+    __tablename__ = "client_payments"
+    __table_args__ = (UniqueConstraint("billing_profile_id", "week_start", name="uq_client_payment_week"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    billing_profile_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("client_billing_profiles.id", ondelete="CASCADE"), index=True
+    )
+    week_start: Mapped[date] = mapped_column(Date, index=True)
+    amount: Mapped[float] = mapped_column(Float, default=0)
+    paid: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    paid_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc)
+    )
+
+    billing_profile: Mapped[ClientBillingProfile] = relationship("ClientBillingProfile", back_populates="payments")
 
 
 class User(Base):

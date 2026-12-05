@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import date, datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -29,6 +29,56 @@ class LoginResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: AuthUserRead
+
+
+class BillingProfileUpdate(BaseModel):
+    """Client billing note attached to one PlayGuard application."""
+
+    client_name: str | None = Field(default=None, max_length=255)
+    live_date: date | None = None
+    weekly_amount: float | None = Field(default=None, ge=0)
+    currency: str = Field(default="USD", min_length=3, max_length=8)
+    notes: str | None = None
+
+
+class BillingPaymentUpdate(BaseModel):
+    """Weekly payment status for one client application."""
+
+    week_start: date
+    amount: float = Field(default=0, ge=0)
+    paid: bool = False
+    paid_on: date | None = None
+    note: str | None = None
+
+
+class BillingPaymentRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    week_start: date
+    amount: float
+    paid: bool
+    paid_on: date | None = None
+    note: str | None = None
+
+
+class BillingRecordRead(BaseModel):
+    """Billing profile plus the current-week payment check for an app."""
+
+    application_id: int
+    package_name: str
+    app_name: str | None = None
+    configured: bool = False
+    client_name: str | None = None
+    live_date: date | None = None
+    weekly_amount: float | None = None
+    currency: str = "USD"
+    notes: str | None = None
+    current_week_start: date
+    current_week_paid: bool = False
+    current_week_amount: float = 0
+    current_week_paid_on: date | None = None
+    current_week_note: str | None = None
+    recent_payments: list[BillingPaymentRead] = Field(default_factory=list)
 
 
 class UserCreateRequest(BaseModel):

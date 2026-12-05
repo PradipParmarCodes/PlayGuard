@@ -2467,11 +2467,91 @@ html, body { background: var(--security-canvas); }
 
 .clientUserActions .btn { min-width: 96px; }
 
+.billingWeekBadge {
+  align-self: center;
+  padding: 9px 12px;
+  border: 1px solid #cfe4ef;
+  border-radius: 12px;
+  background: #f1fbfb;
+  color: #087d78;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.billingGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.billingCard {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid #dce8f1;
+  border-radius: 18px;
+  background: linear-gradient(145deg, #ffffff, #f7fbff);
+  box-shadow: var(--shadow-sm);
+}
+
+.billingCardHead,
+.billingCardHead > div,
+.billingActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.billingCardHead { justify-content: space-between; align-items: flex-start; }
+.billingCardHead h4 { margin: 0; color: #122844; font-size: 16px; }
+.billingCardHead small { color: #70849b; }
+.billingAppIcon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #103b69, #15bba4);
+  color: white;
+  font-weight: 900;
+}
+.billingStatus {
+  padding: 7px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 850;
+  white-space: nowrap;
+}
+.billingStatus.paid { background: #dff8ee; color: #087b5f; }
+.billingStatus.unpaid { background: #fff2d8; color: #a15c00; }
+.billingFields {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr .8fr .65fr;
+  gap: 10px;
+}
+.billingFields label,
+.billingNotesField { display: grid; gap: 6px; color: #5d728a; font-size: 11px; font-weight: 800; }
+.billingNotesField .input { resize: vertical; min-height: 78px; }
+.billingActions { justify-content: flex-end; flex-wrap: wrap; }
+.billingHistory {
+  display: grid;
+  gap: 5px;
+  padding-top: 12px;
+  border-top: 1px solid #e5edf4;
+  color: #6b7f94;
+  font-size: 11px;
+}
+.billingHistory strong { color: #274465; font-size: 12px; }
+.historyPaid { color: #0a866b; }
+.historyUnpaid { color: #ad6a0a; }
+
 @media (max-width: 1100px) {
   .clientCreateForm { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .clientCreateForm > .clientAppPicker { grid-column: 1 / span 2; }
   .clientCreateForm > button { grid-column: 1 / span 2; grid-row: auto; width: auto; justify-self: start; }
   .clientAppOptions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .billingGrid { grid-template-columns: 1fr; }
+  .billingFields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 760px) {
@@ -2480,4 +2560,8 @@ html, body { background: var(--security-canvas); }
   .clientCreateForm > button { grid-column: auto; }
   .clientCreateForm > button { width: 100%; justify-self: stretch; }
   .clientAppOptions { grid-template-columns: 1fr; }
+  .billingCardHead { flex-direction: column; }
+  .billingFields { grid-template-columns: 1fr; }
+  .billingActions { justify-content: stretch; }
+  .billingActions .btn { flex: 1; }
 }
