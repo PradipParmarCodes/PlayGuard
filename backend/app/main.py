@@ -819,9 +819,16 @@ def play_console_status(
 
     state = db.get(PlayConsoleConnection, 1)
     email_matches = state is not None and state.client_email == metadata["client_email"]
-    if not email_matches:
-        _verify_and_persist_state(db)
-        state = db.get(PlayConsoleConnection, 1)
+    # Keep the status endpoint fast and read-only. Full Google Play discovery is
+    # intentionally triggered by the explicit Verify / Check Assigned Apps action
+    # so a serverless page load is not held open by multiple Google API requests.
+    if not email_matches and state is None:
+        state = _get_or_create_play_state(db)
+        state.client_email = metadata["client_email"]
+        state.project_id = metadata["project_id"]
+        state.verified = False
+        state.status_message = "Google Play access is configured and ready to verify."
+        db.commit()
 
     return PlayConsoleStatusRead(
         configured=True,
