@@ -94,11 +94,22 @@ type ComplianceCluesSummary = {
   country_track?: string | null;
   rest_of_world?: boolean | null;
   countries_to_remove?: string[];
+  countries_for_manual_review?: string[];
   already_removed_countries?: string[];
   classification: string;
   detection_confidence?: string;
   country_recommendation?: string;
   api_limitation_note?: string | null;
+};
+
+type AIReview = {
+  classification: string;
+  confidence: string;
+  explanation: string;
+  problems: { issue: string; evidence: string; action: string }[];
+  missing_evidence: string[];
+  country_action: string;
+  source: string;
 };
 
 type PlayPolicyAudit = {
@@ -152,6 +163,16 @@ type AppRecord = {
   latest_policy_audit: PlayPolicyAudit | null;
 };
 
+type PlayReleaseResult = {
+  package_name: string;
+  track: string;
+  release_name: string;
+  version_code: number;
+  status: string;
+  rollout_percent: number | null;
+  submitted_for_review: boolean;
+};
+
 type CurrentUser = {
   id: number;
   username: string;
@@ -201,6 +222,19 @@ type BillingSummary = {
   first_live_paid_count: number;
   first_live_paid_total: number;
 };
+
+function billingTotalsByCurrency(records: BillingRecord[], kind: "paid" | "unpaid" | "firstLive"): string {
+  const totals = new Map<string, number>();
+  for (const record of records) {
+    if (kind === "paid" && !record.current_week_paid) continue;
+    if (kind === "unpaid" && record.current_week_paid) continue;
+    if (kind === "firstLive" && !record.first_live_paid) continue;
+    const amount = kind === "paid" ? record.current_week_amount : kind === "unpaid" ? record.weekly_amount || 0 : record.first_live_paid_amount || 0;
+    const currency = record.currency || "USD";
+    totals.set(currency, (totals.get(currency) || 0) + amount);
+  }
+  return [...totals].map(([currency, amount]) => `${currency} ${amount.toFixed(2)}`).join(" · ") || "—";
+}
 
 type PlayConsoleStatus = {
   configured: boolean;
@@ -410,7 +444,9 @@ function alertStyleMeta(color: string): { cardCls: string; tagCls: string; badge
   return { cardCls: "alertBlue", tagCls: "riskTagBlue", badgeCls: "navBadgeBlue", label: "SMALL CHANGE" };
 }
 
-const API = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8100";
+// Call the API directly for long Play Console checks; Next.js rewrites can drop
+// these requests before Google finishes responding.
+const API = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8001").replace(/\/$/, "");
 
 const SEVERITY_POINTS: Record<string, number> = {
   CRITICAL: 35,
@@ -429,17 +465,31 @@ async function apiFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API}${path}`, { cache: "no-store", ...init, headers });
   if (response.status === 204) return undefined as T;
   const text = await response.text();
-  const payload = text ? JSON.parse(text) : null;
+  let payload: unknown = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      // Proxies and crashed API workers sometimes return plain text or HTML.
+      // Preserve that response so the UI can show the real HTTP error.
+    }
+  }
   if (!response.ok) {
-    const detail = payload && typeof payload.detail === "string"
-      ? payload.detail
-      : payload && Array.isArray(payload.detail)
-      ? payload.detail.map((item: { loc?: (string | number)[]; msg?: string }) => {
+    const errorPayload = payload && typeof payload === "object"
+      ? payload as { detail?: unknown }
+      : null;
+    const detail = typeof errorPayload?.detail === "string"
+      ? errorPayload.detail
+      : Array.isArray(errorPayload?.detail)
+      ? errorPayload.detail.map((item: { loc?: (string | number)[]; msg?: string }) => {
           const location = item.loc?.filter((part) => part !== "body").join(".") || "field";
           return `${location}: ${item.msg || "invalid value"}`;
         }).join("; ")
-      : `Request failed (HTTP ${response.status}).`;
+      : text.trim().slice(0, 400) || `Request failed (HTTP ${response.status}).`;
     throw new Error(detail);
+  }
+  if (text && payload === null) {
+    throw new Error(`Server returned invalid JSON for ${path}.`);
   }
   return payload as T;
 }
@@ -543,13 +593,22 @@ export default function Home() {
   const [apps, setApps] = useState<AppRecord[]>([]);
   const [playStatus, setPlayStatus] = useState<PlayConsoleStatus | null>(null);
   const [selectedAppId, setSelectedAppId] = useState<number | null>(null);
+  const [aiReview, setAiReview] = useState<AIReview | null>(null);
+  const [aiReviewAppId, setAiReviewAppId] = useState<number | null>(null);
+  const [aiReviewLoading, setAiReviewLoading] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [loginUsername, setLoginUsername] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
+  const [editingAccessUserId, setEditingAccessUserId] = useState<number | null>(null);
+  const [editingAccessAppIds, setEditingAccessAppIds] = useState<number[]>([]);
+  const [savingAccess, setSavingAccess] = useState(false);
   const [billingRecords, setBillingRecords] = useState<BillingRecord[]>([]);
+  const [billingClientName, setBillingClientName] = useState("");
+  const [billingAppIds, setBillingAppIds] = useState<number[]>([]);
+  const [billingAdding, setBillingAdding] = useState(false);
   const [billingSummary, setBillingSummary] = useState<BillingSummary | null>(null);
   const [billingDrafts, setBillingDrafts] = useState<Record<number, {
     client_name: string;
@@ -559,6 +618,7 @@ export default function Home() {
     currency: string;
     notes: string;
   }>>({});
+  const [editingBillingAppIds, setEditingBillingAppIds] = useState<number[]>([]);
   const [billingSavingId, setBillingSavingId] = useState<number | null>(null);
   const [billingPaymentId, setBillingPaymentId] = useState<number | null>(null);
   const [newUserUsername, setNewUserUsername] = useState("");
@@ -605,10 +665,24 @@ export default function Home() {
   const [packageName, setPackageName] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [showCreateApp, setShowCreateApp] = useState(false);
+  const [showManualAppAdd, setShowManualAppAdd] = useState(false);
+  const [showBillingAppAdd, setShowBillingAppAdd] = useState(false);
+  const [showClientCreate, setShowClientCreate] = useState(false);
+  const [showNotificationSettings, setShowNotificationSettings] = useState(false);
   const [createPackageName, setCreatePackageName] = useState("");
   const [createDisplayName, setCreateDisplayName] = useState("");
   const [createBuildFile, setCreateBuildFile] = useState<File | null>(null);
   const [createAppBusy, setCreateAppBusy] = useState(false);
+  const [showReleaseForm, setShowReleaseForm] = useState(false);
+  const [releaseAppId, setReleaseAppId] = useState("");
+  const [releaseFile, setReleaseFile] = useState<File | null>(null);
+  const [releaseTrack, setReleaseTrack] = useState("internal");
+  const [releaseName, setReleaseName] = useState("");
+  const [releaseNotes, setReleaseNotes] = useState("");
+  const [releaseLanguage, setReleaseLanguage] = useState("en-US");
+  const [releaseSubmit, setReleaseSubmit] = useState(false);
+  const [releaseRollout, setReleaseRollout] = useState("10");
+  const [releaseBusy, setReleaseBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "success" | "warn" | "error"; title: string; detail?: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [checkingAll, setCheckingAll] = useState(false);
@@ -685,6 +759,35 @@ export default function Home() {
     });
   }
 
+  async function handleAddBillingApps(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const clientName = billingClientName.trim();
+    if (!clientName || billingAppIds.length === 0) {
+      setNotice({ kind: "warn", title: "Select a client and at least one app" });
+      return;
+    }
+    setBillingAdding(true);
+    const selectedCount = billingAppIds.length;
+    try {
+      for (const appId of billingAppIds) {
+        await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${appId}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ client_name: clientName, live_date: null, weekly_amount: null, first_live_paid_amount: null, first_live_paid: false, first_live_paid_on: null, currency: "USD", notes: null }),
+        });
+      }
+      setBillingAppIds([]);
+      await loadBilling();
+      setShowBillingAppAdd(false);
+      setNotice({ kind: "success", title: `${selectedCount} app(s) added to ${clientName}` });
+    } catch (e) {
+      await loadBilling();
+      setNotice({ kind: "error", title: "Could not add every app", detail: e instanceof Error ? e.message : "Unknown error" });
+    } finally {
+      setBillingAdding(false);
+    }
+  }
+
   function updateBillingDraft(
     applicationId: number,
     field: "client_name" | "live_date" | "weekly_amount" | "first_live_paid_amount" | "currency" | "notes",
@@ -710,7 +813,7 @@ export default function Home() {
     if (!draft) return;
     setBillingSavingId(record.application_id);
     try {
-      await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${record.application_id}`, {
+      const saved = await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${record.application_id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -724,13 +827,40 @@ export default function Home() {
           notes: draft.notes.trim() || null,
         }),
       });
+      setBillingDrafts((previous) => ({
+        ...previous,
+        [record.application_id]: {
+          client_name: saved.client_name ?? "",
+          live_date: saved.live_date ?? "",
+          weekly_amount: saved.weekly_amount == null ? "" : String(saved.weekly_amount),
+          first_live_paid_amount: saved.first_live_paid_amount == null ? "" : String(saved.first_live_paid_amount),
+          currency: saved.currency || "USD",
+          notes: saved.notes ?? "",
+        },
+      }));
       await loadBilling();
+      setEditingBillingAppIds((ids) => ids.filter((id) => id !== record.application_id));
       setNotice({ kind: "success", title: `Billing notes saved for ${record.app_name || record.package_name}` });
     } catch (e) {
       setNotice({ kind: "error", title: "Could not save billing notes", detail: e instanceof Error ? e.message : "Unknown error" });
     } finally {
       setBillingSavingId(null);
     }
+  }
+
+  function cancelBillingEdit(record: BillingRecord) {
+    setBillingDrafts((previous) => ({
+      ...previous,
+      [record.application_id]: {
+        client_name: record.client_name ?? "",
+        live_date: record.live_date ?? "",
+        weekly_amount: record.weekly_amount == null ? "" : String(record.weekly_amount),
+        first_live_paid_amount: record.first_live_paid_amount == null ? "" : String(record.first_live_paid_amount),
+        currency: record.currency || "USD",
+        notes: record.notes ?? "",
+      },
+    }));
+    setEditingBillingAppIds((ids) => ids.filter((id) => id !== record.application_id));
   }
 
   async function handleToggleFirstLivePayment(record: BillingRecord) {
@@ -807,6 +937,7 @@ export default function Home() {
       setNewUserPassword("");
       setNewUserAppIds("");
       await loadAdminUsers();
+      setShowClientCreate(false);
       setNotice({ kind: "success", title: "Client user created" });
     } catch (e) {
       setNotice({ kind: "error", title: "Could not create client user", detail: e instanceof Error ? e.message : "Unknown error" });
@@ -853,23 +984,30 @@ export default function Home() {
     }
   }
 
-  async function handleEditClientAccess(user: AdminUser) {
-    const rawIds = window.prompt("Assigned app IDs, comma-separated:", user.application_ids.join(", "));
-    if (rawIds === null) return;
-    const application_ids = rawIds
-      .split(",")
-      .map((value) => Number(value.trim()))
-      .filter((value) => Number.isInteger(value) && value > 0);
+  function handleEditClientAccess(user: AdminUser) {
+    if (editingAccessUserId === user.id) {
+      setEditingAccessUserId(null);
+      return;
+    }
+    setEditingAccessUserId(user.id);
+    setEditingAccessAppIds(user.application_ids);
+  }
+
+  async function handleSaveClientAccess(user: AdminUser) {
+    setSavingAccess(true);
     try {
       await apiFetchJson<AdminUser>(`/api/v1/admin/users/${user.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ application_ids }),
+        body: JSON.stringify({ application_ids: editingAccessAppIds }),
       });
       await loadAdminUsers();
+      setEditingAccessUserId(null);
       setNotice({ kind: "success", title: `App access updated for ${user.username}` });
     } catch (e) {
       setNotice({ kind: "error", title: "Could not update app access", detail: e instanceof Error ? e.message : "Unknown error" });
+    } finally {
+      setSavingAccess(false);
     }
   }
 
@@ -958,10 +1096,21 @@ export default function Home() {
       setLoading(false);
       return;
     }
-    apiFetchJson<CurrentUser>("/api/v1/auth/me")
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10000);
+    apiFetchJson<CurrentUser>("/api/v1/auth/me", { signal: controller.signal })
       .then(setCurrentUser)
-      .catch(() => window.localStorage.removeItem("playguard_token"))
+      .catch((error) => {
+        window.localStorage.removeItem("playguard_token");
+        const message = error instanceof DOMException && error.name === "AbortError"
+          ? "The session check timed out. Confirm the PlayGuard backend is running, then try again."
+          : error instanceof Error ? error.message : "Unknown connection error.";
+        if (!message.includes("HTTP 401") && !message.includes("HTTP 403")) {
+          setNotice({ kind: "error", title: "Could not restore your session", detail: message });
+        }
+      })
       .finally(() => {
+        window.clearTimeout(timeout);
         setAuthReady(true);
         setLoading(false);
       });
@@ -977,7 +1126,7 @@ export default function Home() {
         setNotice({
           kind: "error",
           title: "Cannot reach backend server",
-          detail: e instanceof Error ? e.message : "Make sure API is running on port 8000.",
+          detail: e instanceof Error ? e.message : "Make sure the PlayGuard API is running.",
         })
       )
       .finally(() => setLoading(false));
@@ -1106,15 +1255,33 @@ export default function Home() {
       const verify = currentUser?.role === "master_admin"
         ? await apiFetchJson<PlayConsoleVerifyResponse>("/api/v1/play-console/verify", { method: "POST" })
         : null;
+      if (verify && !verify.verified) {
+        setNotice({
+          kind: "error",
+          title: "Play Console connection failed",
+          detail: [verify.message, verify.remediation_hint].filter(Boolean).join(" "),
+        });
+        return;
+      }
       await refreshAll();
       const freshApps = await apiFetchJson<AppRecord[]>("/api/v1/apps");
+      if (freshApps.length === 0) {
+        setNotice({
+          kind: "warn",
+          title: "No apps available to check",
+          detail: verify?.verified
+            ? "Play Console connected, but returned no apps for this account. Check service account access in Play Console."
+            : "No apps are assigned to this user. Ask the master admin to assign apps.",
+        });
+        return;
+      }
       for (const app of freshApps) {
         setCheckingAppId(app.id);
         await apiFetchJson<AppRecord>(`/api/v1/apps/${app.id}/full-check`, { method: "POST" });
       }
       await refreshAll();
       setNotice({
-        kind: verify && !verify.verified ? "warn" : "success",
+        kind: "success",
         title: `Checked ${freshApps.length} assigned app(s)`,
         detail: "Risk scores, countries, age ratings, and build rules are up to date.",
       });
@@ -1131,6 +1298,7 @@ export default function Home() {
   }
 
   async function handleCheckSingleApp(appId: number) {
+    setAiReview(null);
     setCheckingAppId(appId);
     setSelectedAppId(appId);
     setNotice(null);
@@ -1153,6 +1321,21 @@ export default function Home() {
       });
     } finally {
       setCheckingAppId(null);
+    }
+  }
+
+  async function handleAIReview(appId: number) {
+    setAiReviewLoading(true);
+    setAiReview(null);
+    setNotice(null);
+    try {
+      const result = await apiFetchJson<AIReview>(`/api/v1/apps/${appId}/ai-review`, { method: "POST" });
+      setAiReview(result);
+      setAiReviewAppId(appId);
+    } catch (e) {
+      setNotice({ kind: "error", title: "AI review unavailable", detail: e instanceof Error ? e.message : "Unknown error" });
+    } finally {
+      setAiReviewLoading(false);
     }
   }
 
@@ -1191,6 +1374,7 @@ export default function Home() {
       setDisplayName("");
       setSelectedAppId(created.id);
       await refreshAll();
+      setShowManualAppAdd(false);
       setNotice({ kind: "success", title: `Added ${created.package_name}` });
     } catch (e) {
       setNotice({
@@ -1226,6 +1410,46 @@ export default function Home() {
       setNotice({ kind: "error", title: "Could not create app", detail: e instanceof Error ? e.message : "Unknown error" });
     } finally {
       setCreateAppBusy(false);
+    }
+  }
+
+  async function handlePublishRelease(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const appId = Number(releaseAppId || selectedAppId || apps[0]?.id);
+    if (!Number.isFinite(appId) || !releaseFile) {
+      setNotice({ kind: "warn", title: "Choose an app and AAB", detail: "Select an existing Play Console app and its Android App Bundle (.aab)." });
+      return;
+    }
+    const percent = Math.min(100, Math.max(1, Number(releaseRollout) || 10));
+    if (releaseSubmit) {
+      const app = apps.find((item) => item.id === appId);
+      const trackLabel = releaseTrack === "production" ? "Production" : releaseTrack === "internal" ? "Internal testing" : releaseTrack === "alpha" ? "Closed testing" : "Open testing";
+      const rolloutLabel = releaseTrack === "production" && percent < 100 ? ` at ${percent}% staged rollout` : "";
+      if (!window.confirm(`Submit ${releaseFile.name} for ${app?.display_name || app?.package_name || "this app"} to ${trackLabel}${rolloutLabel}? Google Play will receive this release.`)) return;
+    }
+    setReleaseBusy(true);
+    setNotice(null);
+    try {
+      const body = new FormData();
+      body.set("file", releaseFile);
+      body.set("track", releaseTrack);
+      body.set("release_name", releaseName.trim());
+      body.set("release_notes", releaseNotes.trim());
+      body.set("language", releaseLanguage.trim() || "en-US");
+      body.set("submit_for_review", String(releaseSubmit));
+      body.set("rollout_percent", String(percent));
+      const result = await apiFetchJson<PlayReleaseResult>(`/api/v1/apps/${appId}/publish-release`, { method: "POST", body });
+      setReleaseFile(null);
+      setReleaseName("");
+      setReleaseNotes("");
+      setShowReleaseForm(false);
+      const trackLabel = result.track === "production" ? "Production" : result.track === "internal" ? "Internal testing" : result.track === "alpha" ? "Closed testing" : "Open testing";
+      const statusLabel = result.status === "draft" ? "saved as a draft and not sent for review" : result.status === "inProgress" ? `submitted as a ${result.rollout_percent}% staged rollout` : "submitted to Google Play for review";
+      setNotice({ kind: "success", title: `AAB uploaded · version ${result.version_code}`, detail: `${trackLabel} release ${statusLabel}.` });
+    } catch (error) {
+      setNotice({ kind: "error", title: "Release upload failed", detail: error instanceof Error ? error.message : "Could not upload this release to Google Play." });
+    } finally {
+      setReleaseBusy(false);
     }
   }
 
@@ -1542,6 +1766,7 @@ export default function Home() {
   const navItems: { id: NavTab; icon: string; label: string; badge?: string | number; badgeCls?: string }[] = [
     { id: "overview", icon: "⌂", label: "Command center" },
     { id: "apps", icon: "▣", label: "Apps & releases", badge: apps.length },
+    { id: "releases", icon: "⇧", label: "Release upload" },
     { id: "billing", icon: "₹", label: "Client billing" },
     {
       id: "settings",
@@ -1561,39 +1786,39 @@ export default function Home() {
   const pageTitle: Record<NavTab, { title: string; sub: string }> = {
     overview: {
       title: "Release Safety Command Center",
-      sub: "See what can ship, what needs review, and what must stop.",
+      sub: "Release health across your apps.",
     },
     analytics: {
-      title: "Downloads, Users & Growth Reports",
-      sub: "Track downloads, active users, new users, top countries, and export CSV or PDF reports.",
+      title: "Reports",
+      sub: "Downloads, users, and growth.",
     },
     apps: {
       title: "Apps & Releases",
-      sub: "Scan releases, review evidence, and resolve blockers before publishing.",
+      sub: "Apps and release checks.",
     },
     billing: {
-      title: "Client Billing & Notes",
-      sub: "Track app live dates, weekly fees, payment status, and client notes.",
+      title: "Client billing",
+      sub: "Payments and app notes.",
     },
     policy: {
-      title: "What to Change (Get Out of Risk)",
-      sub: "Follow these exact changes in Google Play Console or app code to lower Risk Score toward 0.",
+      title: "Risk review",
+      sub: "Findings and suggested fixes.",
     },
     releases: {
-      title: "Releases, Countries & Age Rating",
-      sub: "Check release tracks, enabled countries, restricted countries to remove, and public age rating.",
+      title: "Release coverage",
+      sub: "Tracks, countries, and ratings.",
     },
     alerts: {
-      title: "Change Alerts & Direct Notifications",
-      sub: "Color-coded by risk: Red = High Risk, Amber = Medium Risk, Blue = Small Change, Green = Safe.",
+      title: "Activity",
+      sub: "Alerts and changes.",
     },
     vitals: {
-      title: "Crashes, Freezes & User Reviews",
-      sub: "App stability and direct Google Play Store review replies.",
+      title: "App health",
+      sub: "Crashes and reviews.",
     },
     settings: {
       title: "Clients & Access",
-      sub: "Manage client accounts, app assignments, and Play Console connections.",
+      sub: "Client access and connection.",
     },
   };
 
@@ -1627,7 +1852,7 @@ export default function Home() {
           <span className="brandMark">P</span>
           <div>
             <strong>PlayGuard</strong>
-            <small>SIMPLE POLICY GUARD</small>
+              <small>Release safety</small>
           </div>
         </div>
         <div className="navList">
@@ -1648,20 +1873,12 @@ export default function Home() {
           ))}
         </div>
         <div className="sidebarBottom">
-          <div className="sidebarTrust">
-            <span className="trustIcon">✓</span>
-            <div>
-              <strong>R2R PROTECH</strong>
-              <small>{playStatus?.verified ? "Secure • Compliant • Trusted" : "Checking connection…"}</small>
-            </div>
-          </div>
           <div className="sidebarProfile">
             <span className="profileAvatar">{(currentUser.display_name || "P").slice(0, 1).toUpperCase()}</span>
             <div>
               <strong>{currentUser.display_name || "PlayGuard Admin"}</strong>
               <small>{currentUser.role.replace("_", " ")}</small>
             </div>
-            <span className="profileChevron">⌄</span>
           </div>
         </div>
       </aside>
@@ -1669,7 +1886,6 @@ export default function Home() {
       <section className="main">
         <header className="topbar">
           <div>
-            {activeTab === "overview" && <span className="securityBadge">●&nbsp; Security First</span>}
             <h1>{pageTitle[activeTab].title}</h1>
             <p className="topbarSub">{pageTitle[activeTab].sub}</p>
           </div>
@@ -1699,7 +1915,6 @@ export default function Home() {
               <i className="dot" />
               {playStatus?.verified ? `Connected · ${playStatus.discovered_app_count} apps` : "Not connected"}
             </span>
-            <span className="statusChip">{currentUser.display_name} · {currentUser.role.replace("_", " ")}</span>
             <button type="button" className="btn btnGhost btnSm" onClick={handleLogout}>Sign out</button>
             <button
               type="button"
@@ -1707,7 +1922,7 @@ export default function Home() {
               disabled={currentUser.role === "client_viewer" || checkingAll || checkingAppId !== null}
               onClick={() => void handleCheckAllApps()}
             >
-              {checkingAll ? "Checking Assigned Apps…" : "Check Assigned Apps"}
+              {checkingAll ? "Checking apps…" : "Check apps"}
             </button>
           </div>
         </header>
@@ -1765,21 +1980,17 @@ export default function Home() {
                 </div>
 
                 <div>
-                  <h2>Portfolio Health &amp; Play Store Overview</h2>
+                  <h2>Portfolio health</h2>
                   <p>
                     {highRiskCount > 0
                       ? `${highRiskCount} app(s) have high policy risk and ${mediumCount} need adjustments before release.`
                       : mediumCount > 0
                       ? `0 high-risk blockers — ${mediumCount} app(s) have recommended improvements before scaling.`
-                      : "All tracked apps are in healthy standing with 0 critical blockers."}
+                      : apps.length === 0 ? "Connect apps to begin." : "No current blockers found in scanned apps."}
                   </p>
                   <div className="execStatPills">
-                    <span className="execPill">{apps.length} Play Console Apps</span>
+                    <span className="execPill">{apps.length} Apps</span>
                     <span className="execPill">{reportsData?.totals.published_apps ?? 0} Live on Store</span>
-                    <span className="execPill">
-                      {reportsData ? `${reportsData.totals.public_downloads_floor}+ Downloads Tier` : "Downloads Synced"}
-                    </span>
-                    <span className="execPill">Crash Rate {formatPercent(reportsData?.totals.avg_crash_rate)}</span>
                   </div>
                 </div>
 
@@ -1787,10 +1998,10 @@ export default function Home() {
 
                 <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-end" }} className="noPrint">
                   <button type="button" className="btn btnPrimary btnSm" onClick={() => setActiveTab("analytics")}>
-                    Open Downloads &amp; Reports →
+                    View reports
                   </button>
                   <button type="button" className="btn btnGhost btnSm" onClick={() => void handleCopyPortfolioSummary()}>
-                    {copiedSummary ? "Copied Summary ✓" : "Copy Status Summary"}
+                    {copiedSummary ? "Copied" : "Copy summary"}
                   </button>
                 </div>
               </div>
@@ -1976,21 +2187,6 @@ export default function Home() {
                 )}
               </section>
 
-              <div className="systemStatusStrip">
-                <div className="systemStatusItem">
-                  <span className="systemStatusIcon good">✓</span>
-                  <div><strong>System Healthy</strong><small>All services running</small></div>
-                </div>
-                <div className="systemStatusItem">
-                  <span className="systemStatusIcon neutral">▥</span>
-                  <div><strong>Last Updated</strong><small>{formatTimestamp(playStatus?.last_verified_at ?? null)}</small></div>
-                </div>
-                <div className="systemStatusItem">
-                  <span className="systemStatusIcon good">✓</span>
-                  <div><strong>Next Check</strong><small>After your next assigned-app scan</small></div>
-                </div>
-                <div className="statusWave" aria-hidden="true" />
-              </div>
             </>
           );
         })()}
@@ -2717,7 +2913,13 @@ export default function Home() {
               </div>
             )}
 
-            <form className="addForm" onSubmit={handleAddApp}>
+            <div className="addFormToggleRow">
+              <span>Need to track an app by package ID?</span>
+              <button type="button" className="btn btnSecondary btnSm" onClick={() => setShowManualAppAdd((open) => !open)}>
+                {showManualAppAdd ? "Cancel" : "Add package manually"}
+              </button>
+            </div>
+            {showManualAppAdd && <form className="addForm" onSubmit={(event) => void handleAddApp(event)}>
               <input
                 required
                 className="input"
@@ -2735,7 +2937,7 @@ export default function Home() {
               <button type="submit" className="btn btnSecondary">
                 Add App
               </button>
-            </form>
+            </form>}
           </section>
         )}
 
@@ -2743,26 +2945,47 @@ export default function Home() {
           <section className="panel billingPanel">
             <div className="panelHead">
               <div>
-                <h3>Client billing notes</h3>
-                <p>Only manually added or uploaded apps appear here. Track first-live fees and weekly payments separately.</p>
+                <h3>Client billing</h3>
+                <p>Each app has its own 7-day payment cycle, starting from its live date.</p>
               </div>
-              <span className="billingWeekBadge">Week of {billingRecords[0]?.current_week_start ?? "—"}</span>
+              <div className="panelActions">
+                <span className="billingWeekBadge">Each app follows its live date</span>
+                {currentUser.role === "master_admin" && <button type="button" className="btn btnPrimary btnSm" onClick={() => setShowBillingAppAdd((open) => !open)}>{showBillingAppAdd ? "Cancel" : "Add apps to client"}</button>}
+              </div>
             </div>
+
+            {currentUser.role === "master_admin" && showBillingAppAdd && <form className="billingAddForm" onSubmit={(event) => void handleAddBillingApps(event)}>
+              <div className="billingAddHeader"><h4>Add apps to a client</h4><span>One client can have multiple apps.</span></div>
+              <label className="billingClientSelect">Client
+                <input className="input" list="billing-clients" value={billingClientName} onChange={(event) => setBillingClientName(event.target.value)} placeholder="Select or type client name" required />
+                <datalist id="billing-clients">{adminUsers.filter((user) => user.role !== "master_admin").map((user) => <option key={user.id} value={user.display_name} />)}{[...new Set(billingRecords.map((record) => record.client_name).filter(Boolean))].map((name) => <option key={name} value={name ?? ""} />)}</datalist>
+              </label>
+              <fieldset className="billingAppPicker"><legend>Apps to add</legend><div className="clientAppOptions">
+                {apps.filter((app) => !billingRecords.some((record) => record.application_id === app.id)).map((app) => <label className="clientAppOption" key={app.id}>
+                  <input type="checkbox" checked={billingAppIds.includes(app.id)} onChange={(event) => setBillingAppIds((ids) => event.target.checked ? [...ids, app.id] : ids.filter((id) => id !== app.id))} />
+                  <span className="clientAppName">{app.display_name || app.package_name}</span>
+                </label>)}
+                {apps.every((app) => billingRecords.some((record) => record.application_id === app.id)) && <span>All connected apps are already in billing.</span>}
+              </div></fieldset>
+              <button className="btn btnPrimary" type="submit" disabled={billingAdding || billingAppIds.length === 0}>{billingAdding ? "Adding…" : `Add ${billingAppIds.length || "selected"} app(s)`}</button>
+            </form>}
 
             {billingSummary && (
               <div className="billingSummaryGrid">
                 <div className="billingSummaryCard"><small>Apps in billing</small><strong>{billingSummary.app_count}</strong></div>
-                <div className="billingSummaryCard paidSummary"><small>Paid this week</small><strong>{billingSummary.paid_this_week_count} · {billingRecords[0]?.currency || "USD"} {billingSummary.weekly_paid_total.toFixed(2)}</strong></div>
-                <div className="billingSummaryCard dueSummary"><small>Unpaid this week</small><strong>{billingSummary.unpaid_this_week_count} · {billingRecords[0]?.currency || "USD"} {billingSummary.weekly_unpaid_total.toFixed(2)}</strong></div>
-                <div className="billingSummaryCard liveSummary"><small>First live paid</small><strong>{billingSummary.first_live_paid_count} · {billingRecords[0]?.currency || "USD"} {billingSummary.first_live_paid_total.toFixed(2)}</strong></div>
+                <div className="billingSummaryCard paidSummary"><small>Paid this week · {billingSummary.paid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "paid")}</strong></div>
+                <div className="billingSummaryCard dueSummary"><small>Unpaid this week · {billingSummary.unpaid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "unpaid")}</strong></div>
+                <div className="billingSummaryCard liveSummary"><small>First live paid · {billingSummary.first_live_paid_count}</small><strong>{billingTotalsByCurrency(billingRecords, "firstLive")}</strong></div>
               </div>
             )}
 
             {billingRecords.length === 0 ? (
-              <div className="empty">No apps are available for billing notes yet. Add or detect an app first.</div>
+              <div className="empty">No apps in billing yet. Select “Add apps to client” to get started.</div>
             ) : (
-              <div className="billingGrid">
-                {billingRecords.map((record) => {
+              <div className="billingClientGroups">
+                {[...new Set(billingRecords.map((record) => record.client_name || "Unassigned"))].map((clientName) => <section className="billingClientGroup" key={clientName}>
+                  <div className="billingClientGroupHead"><h4>{clientName}</h4><span>{billingRecords.filter((record) => (record.client_name || "Unassigned") === clientName).length} apps</span></div>
+                  <div className="billingGrid">{billingRecords.filter((record) => (record.client_name || "Unassigned") === clientName).map((record) => {
                   const draft = billingDrafts[record.application_id] ?? {
                     client_name: record.client_name ?? "",
                     live_date: record.live_date ?? "",
@@ -2771,6 +2994,7 @@ export default function Home() {
                     currency: record.currency || "USD",
                     notes: record.notes ?? "",
                   };
+                  const isEditing = editingBillingAppIds.includes(record.application_id);
                   return (
                     <article className="billingCard" key={record.application_id}>
                       <div className="billingCardHead">
@@ -2786,20 +3010,29 @@ export default function Home() {
                         </span>
                       </div>
 
-                      <div className="billingFields">
+                      {isEditing ? <div className="billingFields">
                         <label>Client name<input className="input" value={draft.client_name} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "client_name", e.target.value)} placeholder="Client or company" /></label>
                         <label>Live date<input className="input" type="date" value={draft.live_date} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "live_date", e.target.value)} /></label>
                         <label>Weekly amount<input className="input" type="number" min="0" step="0.01" value={draft.weekly_amount} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "weekly_amount", e.target.value)} placeholder="0.00" /></label>
                         <label>First live paid<input className="input" type="number" min="0" step="0.01" value={draft.first_live_paid_amount} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "first_live_paid_amount", e.target.value)} placeholder="0.00" /></label>
                         <label>Currency<input className="input" maxLength={8} value={draft.currency} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "currency", e.target.value)} placeholder="USD" /></label>
-                      </div>
+                      </div> : <div className="billingInfoGrid">
+                        <div><span>Client</span><strong>{record.client_name || "Unassigned"}</strong></div>
+                        <div><span>Live date</span><strong>{record.live_date || "Not set"}</strong></div>
+                        <div><span>This week starts</span><strong>{record.current_week_start}</strong></div>
+                        <div><span>Weekly amount</span><strong>{record.weekly_amount == null ? "Not set" : `${record.currency} ${record.weekly_amount.toFixed(2)}`}</strong></div>
+                        <div><span>First live payment</span><strong>{record.first_live_paid_amount == null ? "Not set" : `${record.currency} ${record.first_live_paid_amount.toFixed(2)}${record.first_live_paid ? " · Paid" : ""}`}</strong></div>
+                        <div><span>Currency</span><strong>{record.currency || "USD"}</strong></div>
+                        <div className="billingInfoNotes"><span>Notes</span><strong>{record.notes || "No notes"}</strong></div>
+                      </div>}
 
-                      <label className="billingNotesField">Notes<textarea className="input" rows={3} value={draft.notes} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "notes", e.target.value)} placeholder="Client reminders, billing terms, contact notes..." /></label>
+                      {isEditing && <label className="billingNotesField">Notes<textarea className="input" rows={3} value={draft.notes} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "notes", e.target.value)} placeholder="Client reminders, billing terms, contact notes..." /></label>}
 
                       <div className="billingActions">
-                        <button type="button" className="btn btnSecondary btnSm" disabled={currentUser.role !== "master_admin" || billingSavingId === record.application_id} onClick={() => void handleSaveBilling(record)}>
-                          {billingSavingId === record.application_id ? "Saving…" : "Save notes"}
-                        </button>
+                        {currentUser.role === "master_admin" && (isEditing ? <>
+                          <button type="button" className="btn btnGhost btnSm" disabled={billingSavingId === record.application_id} onClick={() => cancelBillingEdit(record)}>Cancel</button>
+                          <button type="button" className="btn btnPrimary btnSm" disabled={billingSavingId === record.application_id} onClick={() => void handleSaveBilling(record)}>{billingSavingId === record.application_id ? "Saving…" : "Save"}</button>
+                        </> : <button type="button" className="btn btnSecondary btnSm" onClick={() => setEditingBillingAppIds((ids) => ids.includes(record.application_id) ? ids : [...ids, record.application_id])}>Edit</button>)}
                         <button type="button" className={`btn btnSm ${record.current_week_paid ? "btnGhost" : "btnPrimary"}`} disabled={currentUser.role !== "master_admin" || billingPaymentId === record.application_id} onClick={() => void handleTogglePayment(record)}>
                           {billingPaymentId === record.application_id ? "Updating…" : record.current_week_paid ? "Mark unpaid" : "Mark paid"}
                         </button>
@@ -2822,7 +3055,7 @@ export default function Home() {
                       </div>
                     </article>
                   );
-                })}
+                })}</div></section>)}
               </div>
             )}
           </section>
@@ -2898,6 +3131,32 @@ export default function Home() {
 
                 return (
                   <>
+                    <div className="subBox" style={{ marginBottom: "16px" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: "12px", alignItems: "center", flexWrap: "wrap" }}>
+                        <div>
+                          <h4 style={{ margin: 0 }}>AI evidence review</h4>
+                          <p style={{ margin: "4px 0 0" }}>Checks the meaning of the listing and available APK evidence. It cannot inspect gameplay from a listing alone.</p>
+                        </div>
+                        <button type="button" className="btn btnPrimary btnSm" disabled={aiReviewLoading} onClick={() => void handleAIReview(selectedApp.id)}>
+                          {aiReviewLoading ? "Reviewing…" : "Run AI review"}
+                        </button>
+                      </div>
+                      {aiReview && aiReviewAppId === selectedApp.id && (
+                        <div style={{ marginTop: "12px", display: "grid", gap: "8px" }}>
+                          <strong>{aiReview.classification.replaceAll("_", " ")} · {aiReview.confidence} confidence</strong>
+                          <p style={{ margin: 0 }}>{aiReview.explanation}</p>
+                          {aiReview.problems.map((problem, index) => (
+                            <div key={index} className="subBox">
+                              <strong>{problem.issue}</strong>
+                              <p>Evidence: {problem.evidence}</p>
+                              <p>Action: {problem.action}</p>
+                            </div>
+                          ))}
+                          {aiReview.missing_evidence.length > 0 && <p style={{ margin: 0 }}>Still needed: {aiReview.missing_evidence.join("; ")}</p>}
+                          <p style={{ margin: 0 }}>Countries: {aiReview.country_action === "no_change" ? "No country change suggested" : "Verify eligibility using the actual payment flow and Play Console declarations"}.</p>
+                        </div>
+                      )}
+                    </div>
                     <div className="scoreHero">
                       <div style={{ flex: 1, minWidth: "220px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "8px" }}>
@@ -3451,7 +3710,23 @@ export default function Home() {
               >
                 {checkingAll ? "Refreshing…" : "Refresh All"}
               </button>
+              {currentUser.role === "master_admin" && <button type="button" className="btn btnSecondary btnSm" onClick={() => setShowReleaseForm((open) => !open)}>{showReleaseForm ? "Close upload" : "Upload release"}</button>}
             </div>
+
+            {showReleaseForm && currentUser.role === "master_admin" && <form className="releaseUploadPanel" onSubmit={(event) => void handlePublishRelease(event)}>
+              <div className="releaseUploadIntro"><div><h4>Upload a release to Google Play</h4><p>Choose an existing Play Console app, upload its signed AAB, then save a draft or submit it to a track.</p></div></div>
+              <div className="releaseUploadFields">
+                <label>Play Console app<select className="input" required value={releaseAppId || String(selectedAppId ?? apps[0]?.id ?? "")} onChange={(event) => setReleaseAppId(event.target.value)}><option value="" disabled>Select app</option>{apps.map((app) => <option key={app.id} value={app.id}>{app.display_name || app.package_name} · {app.package_name}</option>)}</select></label>
+                <label>Release track<select className="input" value={releaseTrack} onChange={(event) => setReleaseTrack(event.target.value)}><option value="internal">Internal testing</option><option value="alpha">Closed testing</option><option value="beta">Open testing</option><option value="production">Production</option></select></label>
+                <label>Release name<input className="input" maxLength={100} value={releaseName} onChange={(event) => setReleaseName(event.target.value)} placeholder="Optional, e.g. 2.4.0" /></label>
+                <label className="releaseFileField">Signed Android App Bundle<input required type="file" accept=".aab,application/octet-stream" onChange={(event) => setReleaseFile(event.target.files?.[0] ?? null)} /><small>{releaseFile ? `${releaseFile.name} · ${(releaseFile.size / (1024 * 1024)).toFixed(1)} MB` : "AAB file · up to 1 GB"}</small></label>
+                <label>Release notes language<input className="input" maxLength={20} value={releaseLanguage} onChange={(event) => setReleaseLanguage(event.target.value)} placeholder="en-US" /></label>
+                <label>Release action<select className="input" value={releaseSubmit ? "submit" : "draft"} onChange={(event) => setReleaseSubmit(event.target.value === "submit")}><option value="draft">Save draft · do not send for review</option><option value="submit">Submit to Google Play for review</option></select></label>
+                {releaseSubmit && releaseTrack === "production" && <label>Production rollout (%)<input className="input" type="number" min="1" max="100" value={releaseRollout} onChange={(event) => setReleaseRollout(event.target.value)} /><small>Use 100 for a full rollout; lower values start a staged rollout.</small></label>}
+                <label className="releaseNotesField">Release notes<textarea className="input" rows={3} maxLength={500} value={releaseNotes} onChange={(event) => setReleaseNotes(event.target.value)} placeholder="What changed in this release? · 500 characters max" /><small>{releaseNotes.length}/500</small></label>
+              </div>
+              <div className="releaseUploadFooter"><p>PlayGuard sends the AAB to Google Play and removes its temporary server copy afterward. This upload does not scan the AAB; review the app’s risk report before submitting. New apps still need initial setup in Play Console.</p><button type="submit" className="btn btnPrimary" disabled={releaseBusy || apps.length === 0 || !releaseFile}>{releaseBusy ? "Uploading to Google Play…" : releaseSubmit ? "Upload & submit release" : "Upload & save draft"}</button></div>
+            </form>}
 
             <div className="cardGrid">
               {apps.map((app) => {
@@ -3648,39 +3923,32 @@ export default function Home() {
           <section className="panel notificationsPanel">
             <div className="panelHead">
               <div>
-                <h3>Notifications &amp; Auto-Watcher</h3>
-                <p>
-                  PlayGuard automatically watches Play Console and sends color-coded alerts for any small or big change.
-                </p>
+                <h3>Activity</h3>
+                <p>App changes and items that need your attention.</p>
               </div>
               <div className="panelActions notificationActions">
                 <button
                   type="button"
-                  className="btn btnPrimary btnSm"
+                  className="btn btnSecondary btnSm"
                   disabled={watchingNow}
                   onClick={() => void handleWatchNow()}
                 >
-                  {watchingNow ? "Scanning…" : "Check for Changes Now"}
+                  {watchingNow ? "Checking…" : "Check for updates"}
                 </button>
-                <button type="button" className="btn btnSecondary btnSm" onClick={() => void handleSendTestAlerts()}>
-                  Send Test Color Alerts
+                <button type="button" className={`btn btnSm ${showNotificationSettings ? "btnPrimary" : "btnGhost"}`} onClick={() => setShowNotificationSettings((open) => !open)}>
+                  {showNotificationSettings ? "Close settings" : "Settings"}
                 </button>
                 {unreadAlerts.length > 0 && (
                   <button type="button" className="btn btnGhost btnSm" onClick={() => void handleMarkAllRead()}>
                     Mark All Read
                   </button>
                 )}
-                {alerts.length > 0 && (
-                  <button type="button" className="btn btnGhost btnSm" onClick={() => void handleClearAlerts()}>
-                    Clear All
-                  </button>
-                )}
               </div>
             </div>
 
-            {notifSettings && (
+            {notifSettings && showNotificationSettings && (
               <div className="subBox notificationSettings">
-                <h4>Direct Alert Settings</h4>
+                <div className="notificationSettingsHead"><h4>Notification settings</h4><button type="button" className="btn btnGhost btnSm" onClick={() => void handleSendTestAlerts()}>Send test notification</button></div>
                 <div className="notificationControlGrid">
                   <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
                     <input
@@ -3756,6 +4024,7 @@ export default function Home() {
                     Last auto-check ({formatTimestamp(notifSettings.last_watch_at)}): {notifSettings.last_watch_summary}
                   </p>
                 )}
+                {alerts.length > 0 && <button type="button" className="btn btnGhost btnSm notificationClearButton" onClick={() => void handleClearAlerts()}>Clear notification history</button>}
               </div>
             )}
 
@@ -3784,8 +4053,7 @@ export default function Home() {
 
             {filteredAlerts.length === 0 ? (
               <div className="empty">
-                No notifications yet. Click <strong>Check for Changes Now</strong> or{" "}
-                <strong>Send Test Color Alerts</strong> to preview Red / Amber / Blue / Green alerts.
+                You're all caught up. New app changes that need attention will appear here.
               </div>
             ) : (
               <div className="alertList">
@@ -3849,8 +4117,7 @@ export default function Home() {
           <section className="panel settingsPanel">
             <div className="panelHead">
               <div>
-                <h3>Account &amp; Service Key</h3>
-                <p>PlayGuard automatically uses your fixed Play Console JSON key.</p>
+                <h3>Clients &amp; access</h3>
               </div>
               {currentUser.role === "master_admin" && (
                 <button
@@ -3864,7 +4131,63 @@ export default function Home() {
               )}
             </div>
 
-            <div className="twoCol settingsGrid">
+            {currentUser.role === "master_admin" && (
+              <div className="subBox clientAccessPanel">
+                <div className="panelHead accessPanelHead">
+                  <div><h4 style={{ margin: 0 }}>Client users</h4><p>Manage client logins and their app access.</p></div>
+                  <button type="button" className="btn btnPrimary btnSm" onClick={() => setShowClientCreate((open) => !open)}>{showClientCreate ? "Cancel" : "Add client"}</button>
+                </div>
+                {showClientCreate && <form onSubmit={(event) => void handleCreateClientUser(event)} className="clientCreateForm">
+                  <div className="clientFormFields">
+                    <label className="fieldLabel">Username<input className="input" value={newUserUsername} onChange={(e) => setNewUserUsername(e.target.value)} placeholder="client_acme" required /></label>
+                    <label className="fieldLabel">Client name<input className="input" value={newUserDisplayName} onChange={(e) => setNewUserDisplayName(e.target.value)} placeholder="Acme Games" required /></label>
+                    <label className="fieldLabel">Temporary password<input className="input" type="password" value={newUserPassword} onChange={(e) => setNewUserPassword(e.target.value)} placeholder="12+ characters" required /></label>
+                    <label className="fieldLabel">Access level<select className="input" value={newUserRole} onChange={(e) => setNewUserRole(e.target.value as "client_admin" | "client_viewer")}><option value="client_viewer">View only</option><option value="client_admin">Manage risk</option></select></label>
+                  </div>
+                  <fieldset className="clientAppPicker"><legend>Assigned apps</legend><div className="clientAppOptions">
+                    {apps.map((app) => {
+                      const selected = newUserAppIds.split(",").map((value) => Number(value.trim())).includes(app.id);
+                      return <label key={app.id} className="clientAppOption"><input type="checkbox" checked={selected} onChange={(e) => toggleNewUserApp(app.id, e.target.checked)} /><span className="clientAppName">{app.display_name || app.package_name}</span></label>;
+                    })}
+                    {apps.length === 0 && <span>No apps connected yet.</span>}
+                  </div></fieldset>
+                  <div className="clientFormActions"><span>{newUserAppIds.split(",").filter(Boolean).length} apps selected</span><button className="btn btnPrimary" type="submit">Create client</button></div>
+                </form>}
+                <div className="clientUserList">
+                  {adminUsers.map((user) => {
+                    const assignedApps = user.role === "master_admin" ? apps : apps.filter((app) => user.application_ids.includes(app.id));
+                    return <div key={user.id} className="clientUserRow">
+                      <div className="clientUserMain">
+                        <div className="clientUserIdentity"><span className="clientUserAvatar">{user.display_name.slice(0, 1).toUpperCase()}</span><div><strong>{user.display_name}</strong><span>@{user.username} · {user.role === "client_viewer" ? "View only" : user.role === "client_admin" ? "Manage risk" : "Master admin"} · {user.role === "master_admin" ? "All apps" : `${assignedApps.length} assigned`}</span></div></div>
+                        <div className="clientUserActions">
+                          {user.role !== "master_admin" && <button type="button" className="btn btnGhost btnSm" onClick={() => handleEditClientAccess(user)}>{editingAccessUserId === user.id ? "Cancel" : "Edit apps"}</button>}
+                          <button type="button" className="btn btnGhost btnSm" onClick={() => void handleResetClientPassword(user)}>Reset password</button>
+                          {user.role !== "master_admin" && <button type="button" className="btn btnGhost btnSm" onClick={() => void handleToggleClientUser(user)}>{user.is_active ? "Disable" : "Enable"}</button>}
+                        </div>
+                      </div>
+                      <div className="clientAssignedApps">
+                        {assignedApps.length === 0 && <span className="clientNoApps">No apps assigned. This client will not see any app checks.</span>}
+                        {assignedApps.map((app) => <div className="clientAssignedApp" key={app.id}>
+                          <div><strong>{app.display_name || app.package_name}</strong><small>{app.package_name}</small></div>
+                          <span className={`clientScanState ${app.latest_policy_audit ? "checked" : "pending"}`}>
+                            {app.latest_policy_audit ? `Checked · Risk ${app.latest_policy_audit.risk_score}/100` : "Not checked"}
+                          </span>
+                        </div>)}
+                      </div>
+                      {editingAccessUserId === user.id && <div className="clientAccessEditor">
+                        <strong>Apps this client can see</strong>
+                        <div className="clientAppOptions">
+                          {apps.map((app) => <label key={app.id} className="clientAppOption"><input type="checkbox" checked={editingAccessAppIds.includes(app.id)} onChange={(event) => setEditingAccessAppIds((ids) => event.target.checked ? [...ids, app.id] : ids.filter((id) => id !== app.id))} /><span className="clientAppName">{app.display_name || app.package_name}</span></label>)}
+                        </div>
+                        <button type="button" className="btn btnPrimary btnSm" disabled={savingAccess} onClick={() => void handleSaveClientAccess(user)}>{savingAccess ? "Saving…" : "Save app access"}</button>
+                      </div>}
+                    </div>;
+                  })}
+                </div>
+              </div>
+            )}
+
+            <details className="subBox connectionDetails"><summary>Play Console connection</summary><div className="twoCol settingsGrid">
               <div className="subBox settingsCard connectionCard">
                 <h4>Connection</h4>
                 <div style={{ fontSize: "13px", lineHeight: 1.7 }}>
@@ -3910,49 +4233,12 @@ export default function Home() {
                 </ul>
               </div>
             </div>
-            {currentUser.role === "master_admin" && (
-              <div className="subBox clientAccessPanel">
-                <div className="panelHead accessPanelHead">
-                  <div>
-                    <h4 style={{ margin: 0 }}>Client users &amp; app permissions</h4>
-                    <p style={{ margin: "3px 0 0", fontSize: "12px", color: "#607080" }}>
-                      Clients only see assigned apps. Use app IDs from the Apps page.
-                    </p>
-                  </div>
-                </div>
-                <form onSubmit={handleCreateClientUser} className="clientCreateForm">
-                  <label className="fieldLabel">Username<input className="input" value={newUserUsername} onChange={(e) => setNewUserUsername(e.target.value)} placeholder="client_acme" /></label>
-                  <label className="fieldLabel">Client name<input className="input" value={newUserDisplayName} onChange={(e) => setNewUserDisplayName(e.target.value)} placeholder="Acme Games" /></label>
-                  <label className="fieldLabel">Temporary password<input className="input" type="password" value={newUserPassword} onChange={(e) => setNewUserPassword(e.target.value)} placeholder="12+ characters" /></label>
-                  <label className="fieldLabel">Role<select className="input" value={newUserRole} onChange={(e) => setNewUserRole(e.target.value as "client_admin" | "client_viewer")}><option value="client_viewer">Viewer</option><option value="client_admin">Client admin</option></select></label>
-                  <div className="fieldLabel clientAppPicker">Apps<div className="clientAppOptions">
-                    {apps.map((app) => {
-                      const selected = newUserAppIds.split(",").map((value) => Number(value.trim())).includes(app.id);
-                      return <label key={app.id} className="clientAppOption"><input type="checkbox" checked={selected} onChange={(e) => toggleNewUserApp(app.id, e.target.checked)} />{app.display_name || app.package_name} <span>#{app.id}</span></label>;
-                    })}
-                  </div></div>
-                  <button className="btn btnPrimary" type="submit">Create client user</button>
-                </form>
-                <div className="clientUserList">
-                  {adminUsers.map((user) => (
-                    <div key={user.id} className="clientUserRow">
-                      <div className="clientUserIdentity"><span className="clientUserAvatar">{user.display_name.slice(0, 1).toUpperCase()}</span><div><strong>{user.display_name}</strong><span>@{user.username} · {user.role} · Apps: {user.application_ids.join(", ") || "none"}</span></div></div>
-                      <div className="clientUserActions">
-                        <button type="button" className="btn btnGhost btnSm" onClick={() => void handleEditClientAccess(user)}>Edit apps</button>
-                        <button type="button" className="btn btnGhost btnSm" onClick={() => void handleResetClientPassword(user)}>Reset password</button>
-                        <button type="button" className="btn btnGhost btnSm" onClick={() => void handleToggleClientUser(user)}>{user.is_active ? "Disable" : "Enable"}</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+            </details>
           </section>
         )}
 
         <footer>
-          <span>PLAYGUARD · SIMPLE POLICY GUARD</span>
-          <span>{playStatus?.client_email ?? ""}</span>
+          <span>PlayGuard</span>
         </footer>
       </section>
 

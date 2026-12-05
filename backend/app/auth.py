@@ -90,7 +90,7 @@ async def auth_middleware(request: Request, call_next):
     try:
         payload = decode_access_token(header[7:].strip())
         request.state.user_id = int(payload["sub"])
-    except (KeyError, TypeError, ValueError):
+    except (HTTPException, KeyError, TypeError, ValueError):
         return JSONResponse({"detail": "Invalid session."}, status_code=401)
     return await call_next(request)
 

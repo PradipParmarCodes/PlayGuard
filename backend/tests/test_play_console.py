@@ -608,14 +608,22 @@ class PlayConsoleEndpointTests(unittest.TestCase):
         self.assertEqual(gambling_finding["severity"], "INFO")
         self.assertNotIn("Remove countries", gambling_finding.get("evidence") or "")
 
-    def test_explicit_real_money_context_can_recommend_countries(self):
+    def test_explicit_real_money_context_requires_manual_review(self):
         clues = build_compliance_clues(
             "Play for real money, pay an entry fee, and cash out winnings.",
             country_availability={"countries": ["US", "IN", "AE"]},
         )
         self.assertTrue(clues["is_real_money_signal"])
-        self.assertIn("India", clues["countries_to_remove"])
-        self.assertIn("United Arab Emirates", clues["countries_to_remove"])
+        self.assertEqual(clues["countries_to_remove"], [])
+        self.assertEqual(clues["country_recommendation"], "no_automatic_country_removal")
+        rated = build_compliance_clues(
+            "Play for real money, pay an entry fee, and cash out winnings.",
+            country_availability={"countries": ["US", "IN", "AE"]},
+            public_store={"public_live": True, "age_descriptors": ["Real-Money Gambling"]},
+        )
+        self.assertEqual(rated["country_recommendation"], "manual_country_review")
+        self.assertIn("India", rated["countries_for_manual_review"])
+        self.assertEqual(rated["countries_to_remove"], [])
 
     def test_change_alerts_risk_colors_and_settings_endpoints(self):
         base_audit = {

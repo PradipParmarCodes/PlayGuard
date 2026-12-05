@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     auth_secret: str = "change-this-playguard-auth-secret"
     bootstrap_admin_username: str = "admin"
     bootstrap_admin_password: str | None = None
+    openai_api_key: str | None = None
+    openai_review_model: str = "gpt-5-mini"
 
     model_config = SettingsConfigDict(env_file=str(BACKEND_DIR / ".env"), extra="ignore")
 

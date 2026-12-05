@@ -236,6 +236,7 @@ class ComplianceCluesSummary(BaseModel):
     country_track: str | None = None
     rest_of_world: bool | None = None
     countries_to_remove: list[str] = Field(default_factory=list)
+    countries_for_manual_review: list[str] = Field(default_factory=list)
     already_removed_countries: list[str] = Field(default_factory=list)
     classification: str = "not_gambling"
     detection_confidence: str = "none"
@@ -513,6 +514,16 @@ class StoreListingUpdateRequest(BaseModel):
     contact_email: str | None = Field(default=None, max_length=255)
     contact_website: str | None = Field(default=None, max_length=500)
     changes_not_sent_for_review: bool = False
+
+
+class PlayReleaseRead(BaseModel):
+    package_name: str
+    track: str
+    release_name: str
+    version_code: int
+    status: str
+    rollout_percent: int | None = None
+    submitted_for_review: bool
 
 
 class ReportsTotalsRead(BaseModel):

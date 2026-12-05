@@ -3,6 +3,7 @@ backend/.env
 frontend/.env.local
 .vercel/
 .next/
+frontend/.next-dev/
 node_modules/
 .venv/
 __pycache__/

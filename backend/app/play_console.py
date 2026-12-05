@@ -1343,6 +1343,149 @@ def update_store_listing_and_commit(
         return _run_update(managed_client)
 
 
+def upload_aab_release(
+    package_name: str,
+    bundle_path: Path,
+    *,
+    track: str,
+    release_name: str,
+    release_notes: str,
+    language: str,
+    submit_for_review: bool,
+    rollout_percent: int,
+) -> dict[str, Any]:
+    """Upload an AAB, add it to a Play track, validate, and commit one edit."""
+    metadata, access_token = _resolve_auth_context(None, scopes=[PLAY_PUBLISHER_SCOPE])
+    client_email = metadata["client_email"]
+    project_id = metadata["project_id"]
+    encoded_pkg = quote(package_name, safe="")
+    app_base = f"{PLAY_PUBLISHER_BASE}/applications/{encoded_pkg}"
+
+    with httpx.Client(timeout=httpx.Timeout(300.0, connect=30.0)) as http_client:
+        edit = _request_google_json(
+            http_client, "POST", f"{app_base}/edits", access_token, client_email, project_id, json={}
+        )
+        edit_id = edit.get("id")
+        if not edit_id:
+            raise PlayConsoleApiError(502, "Google Play Android Developer API did not return an edit ID.")
+
+        committed = False
+        try:
+            upload_url = f"https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/{encoded_pkg}/edits/{quote(str(edit_id), safe='')}/bundles"
+
+            def chunks():
+                with bundle_path.open("rb") as bundle_file:
+                    while chunk := bundle_file.read(1024 * 1024):
+                        yield chunk
+
+            try:
+                upload_response = http_client.post(
+                    upload_url,
+                    params={"uploadType": "media"},
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Accept": "application/json",
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(bundle_path.stat().st_size),
+                    },
+                    content=chunks(),
+                )
+            except httpx.HTTPError as exc:
+                raise PlayConsoleApiError(
+                    502,
+                    f"Network error uploading the app bundle to Google Play: {exc}",
+                    remediation_hint="Check the connection and retry. If Google received the bundle, verify the release before uploading again.",
+                    reason="BUNDLE_UPLOAD_NETWORK_ERROR",
+                ) from exc
+
+            if upload_response.status_code >= 400:
+                raise _parse_google_error(upload_response, client_email, project_id)
+            try:
+                uploaded_bundle = upload_response.json()
+            except ValueError as exc:
+                raise PlayConsoleApiError(502, "Google Play returned an unreadable bundle upload response.") from exc
+            version_code = uploaded_bundle.get("versionCode")
+            if version_code is None:
+                raise PlayConsoleApiError(502, "Google Play accepted the upload but did not return a version code.")
+
+            track_response = _request_google_json(
+                http_client,
+                "GET",
+                f"{app_base}/edits/{edit_id}/tracks",
+                access_token,
+                client_email,
+                project_id,
+            )
+            current_track = next(
+                (item for item in track_response.get("tracks", []) or [] if item.get("track") == track),
+                {"track": track, "releases": []},
+            )
+            releases = list(current_track.get("releases") or [])
+            release_status = "draft"
+            if submit_for_review:
+                release_status = "inProgress" if track == "production" and rollout_percent < 100 else "completed"
+
+            release: dict[str, Any] = {
+                "name": release_name.strip() or f"PlayGuard {version_code}",
+                "versionCodes": [int(version_code)],
+                "status": release_status,
+            }
+            if release_notes.strip():
+                release["releaseNotes"] = [{"language": language, "text": release_notes.strip()}]
+            if release_status == "inProgress":
+                release["userFraction"] = rollout_percent / 100
+            releases.append(release)
+
+            _request_google_json(
+                http_client,
+                "PUT",
+                f"{app_base}/edits/{edit_id}/tracks/{quote(track, safe='')}",
+                access_token,
+                client_email,
+                project_id,
+                json={"track": track, "releases": releases},
+            )
+            _request_google_json(
+                http_client,
+                "POST",
+                f"{app_base}/edits/{edit_id}:validate",
+                access_token,
+                client_email,
+                project_id,
+            )
+            _request_google_json(
+                http_client,
+                "POST",
+                f"{app_base}/edits/{edit_id}:commit",
+                access_token,
+                client_email,
+                project_id,
+                params={
+                    "changesInReviewBehavior": "ERROR_IF_IN_REVIEW",
+                    "changesNotSentForReview": "false" if submit_for_review else "true",
+                },
+            )
+            committed = True
+            return {
+                "package_name": package_name,
+                "track": track,
+                "release_name": release["name"],
+                "version_code": int(version_code),
+                "status": release_status,
+                "rollout_percent": rollout_percent if release_status == "inProgress" else None,
+                "submitted_for_review": submit_for_review,
+            }
+        finally:
+            if not committed:
+                try:
+                    http_client.delete(
+                        f"{app_base}/edits/{edit_id}",
+                        headers={"Authorization": f"Bearer {access_token}"},
+                    )
+                except httpx.HTTPError:
+                    pass
+
+
 def fetch_reporting_30d_series(
     package_name: str,
     days: int = 30,

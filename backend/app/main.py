@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,6 +25,7 @@ from app.alerts import (
     snapshot_from_orm_vitals,
 )
 from app.apk_auditor import compute_verdict_and_score, inspect_apk_file
+from app.ai_review import AIReviewError, review_app_evidence
 from app.config import settings
 from app.database import SessionLocal, ensure_schema, get_db
 from app.auth import (
@@ -59,6 +61,7 @@ from app.play_console import (
     probe_play_console_app_state,
     read_configured_metadata,
     reply_to_review,
+    upload_aab_release,
     update_store_listing_and_commit,
     verify_and_list_apps,
     verify_play_console_app_and_policy,
@@ -93,6 +96,7 @@ from app.schemas import (
     PlayConsoleAppInfo,
     PlayConsoleStatusRead,
     PlayConsoleVerifyResponse,
+    PlayReleaseRead,
     ReportsSyncResponse,
     ReviewReplyRequest,
     ReviewReplyResponse,
@@ -483,6 +487,8 @@ _allowed_origins = [
     "http://127.0.0.1:3003",
     "http://localhost:3004",
     "http://127.0.0.1:3004",
+    "http://localhost:3005",
+    "http://127.0.0.1:3005",
 ]
 if settings.frontend_url:
     _allowed_origins.append(settings.frontend_url.rstrip("/"))
@@ -513,18 +519,48 @@ def _list_applications(db: Session, user: User | None = None) -> list[Applicatio
     return list(db.scalars(stmt).unique().all())
 
 
-def _current_week_start() -> date:
-    today = datetime.now(timezone.utc).date()
+_BILLING_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+
+def _billing_today() -> date:
+    return datetime.now(_BILLING_TIMEZONE).date()
+
+
+def _calendar_week_start(today: date) -> date:
     return today - timedelta(days=today.weekday())
+
+
+def _current_week_start(live_date: date | None = None, today: date | None = None) -> date:
+    """Use an app's live date as its recurring 7-day billing-cycle anchor."""
+    today = today or _billing_today()
+    if live_date is None:
+        return _calendar_week_start(today)
+    if today < live_date:
+        return live_date
+    elapsed_days = (today - live_date).days
+    return live_date + timedelta(days=(elapsed_days // 7) * 7)
 
 
 def _billing_record(
     application: Application,
     profile: ClientBillingProfile | None,
     week_start: date,
+    today: date | None = None,
 ) -> BillingRecordRead:
+    today = today or _billing_today()
     payments = list(profile.payments) if profile is not None else []
     current_payment = next((item for item in payments if item.week_start == week_start), None)
+    if current_payment is None and profile is not None and profile.live_date is not None:
+        # Carry forward a payment marked under the previous shared calendar-week
+        # scheme when its paid date falls within this app's current live-date cycle.
+        legacy_week_start = _calendar_week_start(today)
+        current_payment = next((
+            item for item in payments
+            if item.week_start == legacy_week_start
+            and item.paid
+            and item.paid_on is not None
+            and week_start <= item.paid_on <= today
+        ), None)
     return BillingRecordRead(
         application_id=application.id,
         package_name=application.package_name,
@@ -699,18 +735,25 @@ def list_billing(
     current_user: User | None = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Return client billing notes and the current week's payment status."""
-    # Billing is for apps entered by the PlayGuard administrator, not the
-    # automatically discovered Play Console inventory.
-    applications = [app for app in _list_applications(db, current_user) if app.source != "google_play"]
+    """Return apps explicitly added to a client's billing record."""
+    applications = _list_applications(db, current_user)
     profiles = list(
         db.scalars(
             select(ClientBillingProfile).options(joinedload(ClientBillingProfile.payments))
         ).unique().all()
     )
     profiles_by_app = {profile.application_id: profile for profile in profiles}
-    week_start = _current_week_start()
-    return [_billing_record(app, profiles_by_app.get(app.id), week_start) for app in applications]
+    today = _billing_today()
+    return [
+        _billing_record(
+            app,
+            profiles_by_app[app.id],
+            _current_week_start(profiles_by_app[app.id].live_date, today),
+            today,
+        )
+        for app in applications
+        if app.id in profiles_by_app and profiles_by_app[app.id].client_name
+    ]
 
 
 @app.get("/api/v1/billing/summary", response_model=BillingSummaryRead)
@@ -718,7 +761,7 @@ def billing_summary(
     current_user: User | None = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Return separate weekly and first-live payment totals for manually added apps."""
+    """Return separate weekly and first-live payment totals for billed apps."""
     records = list_billing(current_user, db)
     paid_week = [item for item in records if item.current_week_paid]
     unpaid_week = [item for item in records if not item.current_week_paid]
@@ -762,7 +805,7 @@ def update_billing_profile(
     profile.notes = payload.notes.strip() if payload.notes else None
     db.commit()
     db.refresh(profile)
-    return _billing_record(application, profile, _current_week_start())
+    return _billing_record(application, profile, _current_week_start(profile.live_date))
 
 
 @app.put("/api/v1/billing/apps/{app_id}/payment", response_model=BillingRecordRead)
@@ -806,7 +849,7 @@ def update_billing_payment(
     payment.note = payload.note.strip() if payload.note else None
     db.commit()
     db.refresh(profile)
-    return _billing_record(application, profile, _current_week_start())
+    return _billing_record(application, profile, _current_week_start(profile.live_date))
 
 
 @app.post("/api/v1/apps", response_model=ApplicationRead, status_code=201)
@@ -1086,6 +1129,28 @@ def refresh_app_vitals(
     if alert is not None:
         dispatch_direct_notifications([alert], cfg)
     return _get_application_with_details(db, app_id)
+
+
+@app.post("/api/v1/apps/{app_id}/ai-review")
+def ai_review_app(
+    app_id: int,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_risk_manager(current_user)
+    require_app_access(db, current_user, app_id)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None or app_row.latest_policy_audit is None:
+        raise HTTPException(status_code=404, detail="Run a PlayGuard scan before AI review.")
+    audit = app_row.latest_policy_audit
+    try:
+        return review_app_evidence(
+            app_row.package_name,
+            json.loads(audit.listing_json or "{}"),
+            json.loads(audit.summary_json or "{}"),
+        )
+    except AIReviewError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/v1/apps/{app_id}/verify-policy", response_model=ApplicationRead)
@@ -1409,6 +1474,76 @@ def update_app_store_listing(
     if alert is not None:
         dispatch_direct_notifications([alert], cfg)
     return _get_application_with_details(db, app_id)
+
+
+@app.post("/api/v1/apps/{app_id}/publish-release", response_model=PlayReleaseRead)
+def publish_app_release(
+    app_id: int,
+    file: UploadFile = File(...),
+    track: str = Form(default="internal"),
+    release_name: str = Form(default=""),
+    release_notes: str = Form(default=""),
+    language: str = Form(default="en-US"),
+    submit_for_review: bool = Form(default=False),
+    rollout_percent: int = Form(default=10),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Upload an Android App Bundle to an existing Play app and save or submit a track release."""
+    require_master(current_user)
+    application = db.get(Application, app_id)
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    if not file.filename or Path(file.filename).suffix.lower() != ".aab":
+        raise HTTPException(status_code=415, detail="Choose an Android App Bundle (.aab) file.")
+    if track not in {"internal", "alpha", "beta", "production"}:
+        raise HTTPException(status_code=422, detail="Choose internal, closed testing, open testing, or production.")
+    if not 1 <= rollout_percent <= 100:
+        raise HTTPException(status_code=422, detail="Rollout must be from 1% to 100%.")
+    if len(release_name) > 100:
+        raise HTTPException(status_code=422, detail="Release name must be 100 characters or fewer.")
+    if len(release_notes) > 500:
+        raise HTTPException(status_code=422, detail="Release notes must be 500 characters or fewer.")
+    if not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language.strip()):
+        raise HTTPException(status_code=422, detail="Enter a valid release-notes language tag, such as en-US.")
+
+    max_upload_bytes = 1024 * 1024 * 1024
+    total_bytes = 0
+    bundle_path: Path | None = None
+    try:
+        with NamedTemporaryFile(prefix=f"playguard-release-{uuid4().hex}-", suffix=".aab", delete=False) as temp_file:
+            bundle_path = Path(temp_file.name)
+            while chunk := file.file.read(1024 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > max_upload_bytes:
+                    raise HTTPException(status_code=413, detail="AAB exceeds the 1 GB upload limit.")
+                temp_file.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="The selected AAB file is empty.")
+        result = upload_aab_release(
+            application.package_name,
+            bundle_path,
+            track=track,
+            release_name=release_name,
+            release_notes=release_notes,
+            language=language.strip(),
+            submit_for_review=submit_for_review,
+            rollout_percent=rollout_percent,
+        )
+    except HTTPException:
+        raise
+    except PlayConsoleConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlayConsoleApiError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail=_format_api_error_detail(exc),
+        ) from exc
+    finally:
+        file.file.close()
+        if bundle_path is not None:
+            bundle_path.unlink(missing_ok=True)
+    return result
 
 
 @app.get("/api/v1/reports/dashboard", response_model=DashboardReportsRead)

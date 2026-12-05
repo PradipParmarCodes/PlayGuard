@@ -58,10 +58,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
 ```
 
-API docs: http://localhost:8000/docs
+API docs: http://localhost:8001/docs
 
 ## 4. Start Next.js
 
@@ -78,9 +78,11 @@ Dashboard: http://localhost:3000
 
 ## 5. Verify
 
-- Open http://localhost:8000/health
-- Open http://localhost:8000/api/v1/apps
+- Open http://localhost:8001/health
+- Open http://localhost:8001/api/v1/apps
 - Open http://localhost:3000
+
+Live Play Console checks can take a few minutes. The frontend connects directly to the API so long scans are not cut off by a frontend proxy.
 
 ## 6. Stop services
 

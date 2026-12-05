@@ -748,6 +748,18 @@ body {
   margin-top: 14px;
 }
 
+.addFormToggleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line, #e2eaf2);
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .empty {
   text-align: center;
   padding: 30px 16px;
@@ -2148,6 +2160,14 @@ html, body { background: var(--security-canvas); }
   background: linear-gradient(135deg, #ffffff, #f4fbff);
 }
 
+.notificationSettingsHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.notificationClearButton { justify-self: start; }
+
 .notificationSettings h4 {
   margin: 0;
   font: 800 16px Manrope;
@@ -2209,14 +2229,14 @@ html, body { background: var(--security-canvas); }
 
 .notificationsPanel .alertList {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 15px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
 }
 
 .notificationsPanel .alertCard {
   min-width: 0;
-  min-height: 188px;
-  padding: 18px;
+  min-height: 0;
+  padding: 15px 17px;
   border-left-width: 4px;
   background: rgba(255, 255, 255, 0.92);
 }
@@ -2270,6 +2290,7 @@ html, body { background: var(--security-canvas); }
 }
 
 .accessPanelHead h4 { color: var(--ink); font-size: 18px !important; }
+.accessPanelHead p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
 
 .clientCreateForm {
   display: grid;
@@ -2369,6 +2390,9 @@ html, body { background: var(--security-canvas); }
 }
 
 @media (max-width: 760px) {
+  .addFormToggleRow { align-items: stretch; flex-direction: column; }
+  .addFormToggleRow .btn { width: 100%; }
+  .notificationSettingsHead { align-items: flex-start; flex-direction: column; }
   .notificationsPanel .alertList { grid-template-columns: 1fr; }
   .notificationActions { justify-content: flex-start; }
   .notificationControlGrid, .clientCreateForm { grid-template-columns: 1fr; }
@@ -2555,6 +2579,24 @@ html, body { background: var(--security-canvas); }
 .billingFields label,
 .billingNotesField { display: grid; gap: 6px; color: #5d728a; font-size: 11px; font-weight: 800; }
 .billingNotesField .input { resize: vertical; min-height: 78px; }
+.billingInfoGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.billingInfoGrid > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid #e4edf4;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .78);
+}
+.billingInfoGrid span { color: #70849b; font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; }
+.billingInfoGrid strong { color: #203b58; font-size: 13px; overflow-wrap: anywhere; }
+.billingInfoGrid .billingInfoNotes { grid-column: 1 / -1; }
+.billingInfoNotes strong { white-space: pre-wrap; font-weight: 600; }
 .billingActions { justify-content: flex-end; flex-wrap: wrap; }
 .billingHistory {
   display: grid;
@@ -2586,7 +2628,111 @@ html, body { background: var(--security-canvas); }
   .clientAppOptions { grid-template-columns: 1fr; }
   .billingCardHead { flex-direction: column; }
   .billingFields { grid-template-columns: 1fr; }
+  .billingInfoGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .billingInfoGrid .billingInfoNotes { grid-column: 1 / -1; }
   .billingSummaryGrid { grid-template-columns: 1fr; }
   .billingActions { justify-content: stretch; }
   .billingActions .btn { flex: 1; }
+}
+
+/* Compact layout and resilient client access form. */
+.shell, .main, .panel, .subBox, .appCard, .metric { min-width: 0; }
+.main { width: 100%; max-width: 100%; padding: 24px clamp(16px, 2.6vw, 42px) 36px; }
+.topbar { display: flex; align-items: center; gap: 18px; margin-bottom: 18px; }
+.topbar > div:first-child { min-width: 0; }
+.topbar h1 { margin: 0; font-size: clamp(23px, 2.1vw, 31px); line-height: 1.15; }
+.topbarSub { margin: 5px 0 0; font-size: 13px; }
+.topbarRight { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; min-width: 0; gap: 7px; }
+.topbarRight .btn, .topbarRight .statusChip { white-space: nowrap; }
+.sidebarBottom { margin-top: auto; }
+.panel { padding: clamp(16px, 2vw, 25px); }
+.panelHead { gap: 12px; flex-wrap: wrap; padding-bottom: 12px; margin-bottom: 14px; }
+.panelHead p { margin-top: 3px; }
+.cardGrid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); }
+.twoCol, .settingsGrid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); }
+.clientAccessPanel { gap: 16px; margin: 0; padding: clamp(16px, 2vw, 24px); }
+.clientCreateForm { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 0; border: 0; background: none; }
+.clientFormFields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.clientCreateForm > .clientAppPicker { grid-column: auto; }
+.clientAppPicker { min-width: 0; margin: 0; padding: 14px; border: 1px solid #dce7f1; border-radius: 14px; }
+.clientAppPicker legend { padding: 0 6px; color: #244465; font-weight: 800; }
+.clientAppOptions { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); max-height: 190px; overflow-y: auto; gap: 8px; border: 0; padding: 0; background: transparent; }
+.clientAppOption { min-width: 0; min-height: 42px; padding: 8px 10px; border: 1px solid #e0eaf3; border-radius: 10px; background: white; font-size: 13px; white-space: normal; }
+.clientAppName { display: block; min-width: 0; overflow-wrap: anywhere; margin: 0 !important; color: #244465 !important; }
+.clientFormActions { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; color: #5a708a; font-size: 13px; }
+.clientCreateForm .clientFormActions > button { grid-column: auto; grid-row: auto; width: auto; min-width: 154px; }
+.clientUserRow { flex-wrap: wrap; }
+.clientUserRow { display: grid; width: 100%; gap: 14px; }
+.clientUserMain { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; min-width: 0; }
+.clientAssignedApps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 8px; width: 100%; }
+.clientAssignedApp { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid #e2eaf3; border-radius: 11px; background: #f8fbfe; }
+.clientAssignedApp > div { min-width: 0; }
+.clientAssignedApp strong { display: block; font-size: 13px; overflow-wrap: anywhere; }
+.clientAssignedApp small { display: block; margin-top: 3px; color: #708199; font-size: 11px; overflow-wrap: anywhere; }
+.clientScanState { flex: 0 0 auto; padding: 4px 8px; border-radius: 99px; font-size: 11px; font-weight: 800; }
+.clientScanState.checked { background: #dff8ef; color: #08745d; }
+.clientScanState.pending { background: #fff1d8; color: #995d0a; }
+.clientNoApps { color: #8b5a15; font-size: 13px; }
+.clientAccessEditor { display: grid; gap: 12px; padding: 14px; border: 1px solid #cddfec; border-radius: 12px; background: #f5faff; }
+.clientAccessEditor > strong { font-size: 13px; color: #244465; }
+.clientAccessEditor > button { justify-self: start; }
+.billingAddForm { display: grid; grid-template-columns: minmax(180px, 320px) minmax(0, 1fr) auto; align-items: end; gap: 14px; margin: 0 0 22px; padding: 18px; border: 1px solid #cfe4df; border-radius: 17px; background: #f2fbf8; }
+.billingAddHeader { grid-column: 1 / -1; }
+.billingAddHeader h4 { margin: 0 0 3px; color: #153a3b; font-size: 17px; }
+.billingAddHeader span { color: #5d7776; font-size: 13px; }
+.billingClientSelect { display: grid; gap: 6px; min-width: 0; color: #345d60; font-size: 13px; font-weight: 800; }
+.billingClientSelect .input { width: 100%; }
+.billingAppPicker { min-width: 0; margin: 0; padding: 8px 10px; border: 1px solid #cde1db; border-radius: 12px; }
+.billingAppPicker legend { padding: 0 5px; color: #345d60; font-size: 13px; font-weight: 800; }
+.billingAppPicker .clientAppOptions { grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); max-height: 150px; }
+.billingClientGroups { display: grid; gap: 22px; }
+.billingClientGroup { min-width: 0; }
+.billingClientGroupHead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 0 2px 9px; margin-bottom: 12px; border-bottom: 1px solid #dbe7ee; }
+.billingClientGroupHead h4 { margin: 0; color: #153a3b; font-size: 18px; }
+.billingClientGroupHead span { color: #617a82; font-size: 13px; }
+.billingSummaryCard strong { overflow-wrap: anywhere; }
+.clientUserIdentity > div > span { white-space: normal; overflow-wrap: anywhere; }
+.clientUserActions { max-width: 100%; }
+.connectionDetails { margin-top: 16px; padding: 15px; }
+.connectionDetails summary { cursor: pointer; font-weight: 800; color: #244465; }
+.connectionDetails .settingsGrid { margin-top: 16px !important; }
+.settingsCard { overflow-wrap: anywhere; }
+.appCard, .billingCard { overflow-wrap: anywhere; }
+.releaseUploadPanel { display: grid; gap: 16px; margin: 0 0 22px; padding: clamp(14px, 2vw, 22px); border: 1px solid #c8dfd8; border-radius: 17px; background: linear-gradient(140deg, #f3fbf8, #f4f8ff); }
+.releaseUploadIntro h4 { margin: 0; color: #153a3b; font-size: 18px; }
+.releaseUploadIntro p { margin: 4px 0 0; color: #60758b; font-size: 13px; }
+.releaseUploadFields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; gap: 13px; }
+.releaseUploadFields label { display: grid; min-width: 0; gap: 6px; color: #435d75; font-size: 12px; font-weight: 800; }
+.releaseUploadFields .input { width: 100%; min-width: 0; }
+.releaseFileField input[type="file"] { width: 100%; min-height: 40px; padding: 8px; border: 1px dashed #9bb8ad; border-radius: 10px; background: white; color: #3a526d; font-size: 12px; }
+.releaseUploadFields label small { color: #6d8198; font-size: 11px; font-weight: 500; overflow-wrap: anywhere; }
+.releaseNotesField { grid-column: 1 / -1; }
+.releaseUploadFooter { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+.releaseUploadFooter p { max-width: 780px; margin: 0; color: #66778b; font-size: 12px; line-height: 1.55; }
+.releaseUploadFooter .btn { flex: 0 0 auto; }
+@media (max-width: 1250px) {
+  .topbar { align-items: flex-start; flex-direction: column; }
+  .topbarRight { justify-content: flex-start; }
+  .execHero { grid-template-columns: 120px minmax(0, 1fr); }
+  .execHero .heroShield { display: none; }
+  .execHero .noPrint { grid-column: 2; align-items: flex-start !important; flex-direction: row !important; flex-wrap: wrap; }
+}
+@media (max-width: 760px) {
+  .releaseUploadFields { grid-template-columns: 1fr; }
+  .releaseNotesField { grid-column: auto; }
+  .releaseUploadFooter { align-items: stretch; flex-direction: column; }
+  .releaseUploadFooter .btn { width: 100%; }
+  .billingAddForm { grid-template-columns: 1fr; }
+  .billingAddHeader { grid-column: auto; }
+  .main { padding: 16px 12px 32px; }
+  .topbarRight { width: 100%; }
+  .topbarRight .btn { flex: 1 1 auto; }
+  .clientFormFields { grid-template-columns: 1fr; }
+  .clientFormActions { align-items: stretch; flex-direction: column; }
+  .clientCreateForm .clientFormActions > button { width: 100%; }
+  .clientUserActions { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .clientUserMain { align-items: stretch; flex-direction: column; }
+  .clientUserActions .btn { min-width: 0; padding: 8px 4px; font-size: 12px; }
+  .execHero { grid-template-columns: 1fr; }
+  .execHero .noPrint { grid-column: auto; }
 }

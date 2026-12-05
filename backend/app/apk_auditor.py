@@ -837,10 +837,12 @@ def build_compliance_clues(
     else:
         detection_confidence = "none"
 
-    if is_real_money_signal:
-        country_recommendation = "review_restricted_countries"
-    else:
-        country_recommendation = "no_automatic_country_removal"
+    # Listing text is a screening clue, not proof of a regulated real-money
+    # product. Only an explicit public Play rating can raise a country review;
+    # even that does not establish which jurisdictions require exclusion.
+    country_recommendation = (
+        "manual_country_review" if has_public_real_gambling else "no_automatic_country_removal"
+    )
 
     api_limitation_note: str | None = None
     if not public_live:
@@ -858,10 +860,10 @@ def build_compliance_clues(
 
     countries_to_remove: list[str] = []
     already_removed_countries: list[str] = []
-    # The country-removal list is only valid for real-money evidence. A
-    # simulated/social game may need age-rating or local classification review,
-    # but this scan must not tell the developer to remove all these countries.
-    if is_real_money_signal and country_availability:
+    # Only report potentially affected enabled markets for manual review when
+    # Play itself publicly labels the app real-money gambling. Listing phrases
+    # alone can never produce a country-removal list.
+    if has_public_real_gambling and country_availability:
         raw_codes = country_availability.get("countries")
         if isinstance(raw_codes, list):
             code_set = {str(c).upper() for c in raw_codes}
@@ -893,7 +895,8 @@ def build_compliance_clues(
         "country_count": ca_count,
         "country_track": ca_track,
         "rest_of_world": ca_row,
-        "countries_to_remove": countries_to_remove,
+        "countries_to_remove": [],
+        "countries_for_manual_review": countries_to_remove,
         "already_removed_countries": already_removed_countries,
         "classification": classification,
         "detection_confidence": detection_confidence,
@@ -926,13 +929,13 @@ def _evaluate_gambling_and_age(
         _add_finding(
             findings,
             rule_id="POLICY_REAL_MONEY_PAYMENT_GAMBLING",
-            severity="CRITICAL",
+            severity="MEDIUM",
             category="Gambling & Payments",
-            title="Casino/gambling app contains external payment or UPI SDK",
+            title="Review payment SDK use and real-money wording",
             description=(
-                f"Found {', '.join(real_money_sdks)} inside the APK alongside gambling words in the Store listing."
+                f"Found {', '.join(real_money_sdks)} inside the APK alongside real-money wording in the Store listing. This does not establish how payments are used."
             ),
-            remediation="Remove external payment/UPI SDKs for a social casino game, or upload valid real-money gambling licenses in Play Console.",
+            remediation="Verify whether the SDK handles real-world stakes or payouts. Check Play Console declarations and market eligibility before changing distribution.",
             location="APK Code + Play Store Listing",
             evidence=", ".join(real_money_sdks),
         )
@@ -975,17 +978,17 @@ def _evaluate_gambling_and_age(
     evidence_parts: list[str] = []
     if clues["gambling_keywords"]:
         evidence_parts.append(f"Listing words: {', '.join(clues['gambling_keywords'][:5])}")
-    if to_remove:
-        evidence_parts.append(f"Remove countries: {', '.join(to_remove)}")
+    if clues["countries_for_manual_review"]:
+        evidence_parts.append(f"Countries for manual review: {', '.join(clues['countries_for_manual_review'])}")
     if clues["already_removed_countries"]:
         evidence_parts.append(f"Already excluded: {', '.join(clues['already_removed_countries'][:8])}")
 
     if real_money_sdks and clues["is_real_money_signal"]:
-        severity = "HIGH"
-        title = "Gambling listing + external payment SDK needs country & license review"
+        severity = "MEDIUM"
+        title = "Payment SDK and real-money wording need manual review"
         description = f"APK contains {', '.join(real_money_sdks)} and targets {clues['country_count'] or '?'} countries."
         remediation = (
-            f"Remove {', '.join(real_money_sdks)} if this is a free social game, or restrict Countries/regions strictly to countries where you hold a gambling license."
+            "Verify actual gameplay and payment flows, then review Play Console declarations and market eligibility. Do not change countries from wording alone."
         )
     elif clues["classification"] == "simulated_gambling":
         severity = "INFO"
@@ -997,24 +1000,13 @@ def _evaluate_gambling_and_age(
             "Do not remove countries based on this scan alone. Confirm the Play Console Content Rating / IARC answers and check any local age-rating requirements for the countries you target."
         )
         evidence_parts.append("Simulated/no-real-money indicators found; no country list generated.")
-    elif clues["is_real_money_signal"] and (to_remove or rest_of_world):
-        severity = "HIGH"
-        if to_remove:
-            title = f"Remove {len(to_remove)} restricted countries for casino/slot apps"
-            remove_text = ", ".join(to_remove)
-            row_note = " Turn OFF 'Add new countries automatically (Rest of World)' as well." if rest_of_world else ""
-            description = (
-                f"Your store listing uses casino/slot words ({', '.join(clues['gambling_keywords'][:3])}), "
-                f"and track '{track_label}' is still enabled in {len(to_remove)} strict anti-gambling/licensing countries ({clues['country_count']} total)."
-            )
-            remediation = (
-                f"Go to Play Console → {track_label} track → Countries / regions and REMOVE: {remove_text}.{row_note} "
-                "Or, if this is not a casino game, remove casino/slot words from your Store Description."
-            )
-        else:
-            title = "Turn off 'Rest of World' for casino-themed app"
-            description = "Automatic 'Rest of World' rollout can publish casino listings into restricted markets automatically."
-            remediation = f"In Play Console → {track_label} track → Countries / regions, turn OFF 'Rest of World' coverage."
+    elif clues["is_real_money_signal"] and (clues["countries_for_manual_review"] or rest_of_world):
+        severity = "HIGH" if clues["country_recommendation"] == "manual_country_review" else "INFO"
+        title = "Review real-money classification and country eligibility"
+        description = "Real-money wording or public rating needs review against actual gameplay, payments, and Play Console declarations."
+        remediation = (
+            "Confirm whether users can stake or withdraw real-world value. If so, check licensing and Google Play eligibility for each targeted market before changing country availability."
+        )
     elif not clues["is_real_money_signal"]:
         severity = "INFO"
         title = "Gambling-like wording found — no automatic country removal"
