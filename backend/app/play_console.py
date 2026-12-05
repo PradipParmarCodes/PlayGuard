@@ -1,4 +1,6 @@
 from datetime import date, timedelta
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,7 +61,26 @@ def _secrets_file_path() -> Path:
 
 
 def resolve_credentials_path() -> tuple[Path | None, str]:
-    """Return the configured service account path and its source ('env_file', 'uploaded_file', or 'none')."""
+    """Return the configured service account path and its source without exposing key material."""
+    if settings.google_play_service_account_json_b64:
+        try:
+            raw_bytes = base64.b64decode(
+                settings.google_play_service_account_json_b64.strip(),
+                validate=True,
+            )
+            parse_service_account_json(raw_bytes)
+        except (ValueError, TypeError, base64.binascii.Error, PlayConsoleConfigError) as exc:
+            raise PlayConsoleConfigError(
+                "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64 is not a valid service-account JSON key."
+            ) from exc
+
+        key_hash = hashlib.sha256(raw_bytes).hexdigest()[:24]
+        candidate = Path(tempfile.gettempdir()) / f"playguard-service-account-{key_hash}.json"
+        if not candidate.is_file() or candidate.read_bytes() != raw_bytes:
+            candidate.write_bytes(raw_bytes)
+            os.chmod(candidate, 0o600)
+        return candidate, "env_secret"
+
     if settings.google_play_service_account_file:
         candidate = Path(settings.google_play_service_account_file).expanduser()
         if not candidate.is_absolute():
