@@ -96,6 +96,8 @@ type ComplianceCluesSummary = {
   countries_to_remove?: string[];
   already_removed_countries?: string[];
   classification: string;
+  detection_confidence?: string;
+  country_recommendation?: string;
   api_limitation_note?: string | null;
 };
 
@@ -2890,6 +2892,9 @@ export default function Home() {
                 const removeList = clues?.countries_to_remove ?? [];
                 const alreadyRemoved = clues?.already_removed_countries ?? [];
                 const isSimulatedGambling = clues?.classification === "simulated_gambling";
+                const isNoRealMoneyReview = Boolean(
+                  clues?.is_gambling_related && !clues?.is_real_money_signal && !isSimulatedGambling
+                );
 
                 return (
                   <>
@@ -2908,6 +2913,11 @@ export default function Home() {
                         {isSimulatedGambling && (
                           <div className="simBanner" style={{ marginTop: "10px" }}>
                             <strong>Simulated / no-real-money signals detected.</strong> Country removal is not recommended by this scan alone; verify Content Rating and local age-rating requirements.
+                          </div>
+                        )}
+                        {isNoRealMoneyReview && (
+                          <div className="simBanner" style={{ marginTop: "10px" }}>
+                            <strong>No explicit real-money evidence found.</strong> Isolated game words do not trigger country-removal advice. Confirm whether the app uses only virtual items or points.
                           </div>
                         )}
                       </div>

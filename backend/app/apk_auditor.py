@@ -220,17 +220,31 @@ LISTING_SPAM_PATTERN = re.compile(
 )
 
 GAMBLING_CONTENT_PATTERN = re.compile(
-    r"\b(real[\s_-]?money|cash[\s_-]?out|withdraw|slot|casino|roulette|teen[\s_-]?patti|rummy|betting|jackpot)\b",
+    r"\b(real[\s_-]?money|cash[\s_-]?out|withdraw|slot(?:s)?|casino|roulette|teen[\s_-]?patti|"
+    r"rummy|poker|bingo|lottery|sports[\s_-]?(?:book|betting)|betting|wagering|jackpot)\b",
     re.IGNORECASE,
 )
 
 SIMULATED_GAMBLING_PATTERN = re.compile(
-    r"\b(social[\s_-]?casino|simulated[\s_-]?gambling|no\s+real[\s_-]?money|no\s+cash\s+prizes?|for\s+entertainment\s+only|virtual\s+coins?)\b",
+    r"\b(social[\s_-]?casino|simulated[\s_-]?gambling|(?:no|not|without)\s+real[\s_-]?money|"
+    r"(?:no|not|without)\s+cash\s+(?:prizes?|rewards?|payouts?)|(?:no|not|without)\s+(?:wagering|betting)|"
+    r"for\s+entertainment\s+only|virtual\s+coins?|in[\s_-]?game\s+points?)\b",
     re.IGNORECASE,
 )
 
+# These are deliberately contextual. A standalone "deposit", "withdraw", "win",
+# "reward", or "jackpot" can describe ordinary game/UI language and must not
+# cause country-removal advice. This pattern only accepts explicit money/value
+# language or a money transaction paired with a financial object.
 REAL_MONEY_CONTENT_PATTERN = re.compile(
-    r"\b(real[\s_-]?money|cash[\s_-]?(?:out|prize|reward|rewards|winnings?|payouts?)|withdraw(?:al)?|deposit|wager(?:ed|ing)?|stake(?:d|s)?|bet(?:ting)?|entry\s+fee|monetary\s+prize|prize\s+money)\b",
+    r"\b(?:real[\s_-]?money|real[\s_-]?world\s+(?:money|value)|"
+    r"cash[\s_-]?(?:out|prize|reward|rewards|winnings?|payouts?)|"
+    r"(?:withdraw(?:al)?|cash[\s_-]?out|payout|wager(?:ed|ing)?|stake(?:d|s)?|bet(?:ting)?|deposit)"
+    r"\s+(?:real[\s_-]?)?(?:money|cash|funds|winnings?|prizes?|payouts?|payment|wallet|currency)|"
+    r"(?:money|cash|funds|winnings?|prizes?|payouts?|payment|wallet|currency)\s+"
+    r"(?:withdraw(?:al)?|cash[\s_-]?out|payout|wager(?:ed|ing)?|stake(?:d|s)?|bet(?:ting)?|deposit)|"
+    r"entry\s+fee|buy[\s_-]?in|monetary\s+prize|prize\s+money|"
+    r"paid\s+(?:entry|tournament|contest)|cash\s+reward(?:s)?)\b",
     re.IGNORECASE,
 )
 
@@ -812,6 +826,22 @@ def build_compliance_clues(
     else:
         classification = "gambling_unclassified"
 
+    if has_public_real_gambling or len(real_money_keywords) >= 2:
+        detection_confidence = "high"
+    elif real_money_keywords:
+        detection_confidence = "medium"
+    elif has_sim_disclaimer or has_public_sim_gambling:
+        detection_confidence = "high"
+    elif keywords:
+        detection_confidence = "low"
+    else:
+        detection_confidence = "none"
+
+    if is_real_money_signal:
+        country_recommendation = "review_restricted_countries"
+    else:
+        country_recommendation = "no_automatic_country_removal"
+
     api_limitation_note: str | None = None
     if not public_live:
         api_limitation_note = (
@@ -866,6 +896,8 @@ def build_compliance_clues(
         "countries_to_remove": countries_to_remove,
         "already_removed_countries": already_removed_countries,
         "classification": classification,
+        "detection_confidence": detection_confidence,
+        "country_recommendation": country_recommendation,
         "api_limitation_note": api_limitation_note,
     }
 
@@ -965,7 +997,7 @@ def _evaluate_gambling_and_age(
             "Do not remove countries based on this scan alone. Confirm the Play Console Content Rating / IARC answers and check any local age-rating requirements for the countries you target."
         )
         evidence_parts.append("Simulated/no-real-money indicators found; no country list generated.")
-    elif to_remove or rest_of_world:
+    elif clues["is_real_money_signal"] and (to_remove or rest_of_world):
         severity = "HIGH"
         if to_remove:
             title = f"Remove {len(to_remove)} restricted countries for casino/slot apps"
@@ -983,6 +1015,17 @@ def _evaluate_gambling_and_age(
             title = "Turn off 'Rest of World' for casino-themed app"
             description = "Automatic 'Rest of World' rollout can publish casino listings into restricted markets automatically."
             remediation = f"In Play Console → {track_label} track → Countries / regions, turn OFF 'Rest of World' coverage."
+    elif not clues["is_real_money_signal"]:
+        severity = "INFO"
+        title = "Gambling-like wording found — no automatic country removal"
+        description = (
+            "The listing contains game or gambling-themed words, but this scan found no explicit real-money transaction evidence."
+        )
+        remediation = (
+            "Do not disable countries based on isolated words such as jackpot, slot, reward, deposit, or withdraw. "
+            "Confirm the app uses only virtual items or points; if it accepts real money, add clear payment/wagering evidence and complete the Play Console gambling declarations."
+        )
+        evidence_parts.append("No explicit real-money transaction evidence; country list not generated.")
     elif clues["public_live"] and has_sim_badge and clues["has_simulated_disclaimer"]:
         severity = "INFO"
         title = "Casino safeguards & restricted country exclusions look good"

@@ -567,6 +567,56 @@ class PlayConsoleEndpointTests(unittest.TestCase):
         self.assertEqual(verdict, "PASS")
         self.assertEqual(risk_score, 0)
 
+    def test_ambiguous_game_words_do_not_trigger_country_removal(self):
+        clues = build_compliance_clues(
+            "Circus on the Stones. Match colorful stones, earn points, unlock levels, and enjoy a fun casual puzzle challenge.",
+            detected_sdks=["Firebase SDK"],
+            country_availability={
+                "track": "production",
+                "country_count": 170,
+                "rest_of_world": True,
+                "countries": ["US", "IN", "AE", "TR"],
+            },
+        )
+        self.assertFalse(clues["is_real_money_signal"])
+        self.assertEqual(clues["countries_to_remove"], [])
+        self.assertEqual(clues["country_recommendation"], "no_automatic_country_removal")
+
+        findings: list[dict] = []
+        evaluate_permissions_and_listing(
+            ["android.permission.INTERNET"],
+            [
+                {
+                    "language": "en-US",
+                    "title": "Circus on the Stones",
+                    "shortDescription": "A casual puzzle adventure with colorful stones.",
+                    "fullDescription": "Complete levels, collect virtual points, and play offline. No real money, cash prizes, wagers, or withdrawals.",
+                }
+            ],
+            {"contactEmail": "dev@example.com"},
+            [],
+            findings,
+            detected_sdks=["Firebase SDK"],
+            country_availability={
+                "track": "production",
+                "country_count": 170,
+                "rest_of_world": True,
+                "countries": ["US", "IN", "AE", "TR"],
+            },
+        )
+        gambling_finding = next(item for item in findings if item["rule_id"] == "POLICY_GAMBLING_LISTING")
+        self.assertEqual(gambling_finding["severity"], "INFO")
+        self.assertNotIn("Remove countries", gambling_finding.get("evidence") or "")
+
+    def test_explicit_real_money_context_can_recommend_countries(self):
+        clues = build_compliance_clues(
+            "Play for real money, pay an entry fee, and cash out winnings.",
+            country_availability={"countries": ["US", "IN", "AE"]},
+        )
+        self.assertTrue(clues["is_real_money_signal"])
+        self.assertIn("India", clues["countries_to_remove"])
+        self.assertIn("United Arab Emirates", clues["countries_to_remove"])
+
     def test_change_alerts_risk_colors_and_settings_endpoints(self):
         base_audit = {
             "audited_version_code": "10",

@@ -238,6 +238,8 @@ class ComplianceCluesSummary(BaseModel):
     countries_to_remove: list[str] = Field(default_factory=list)
     already_removed_countries: list[str] = Field(default_factory=list)
     classification: str = "not_gambling"
+    detection_confidence: str = "none"
+    country_recommendation: str = "no_automatic_country_removal"
     api_limitation_note: str | None = None
 
 
