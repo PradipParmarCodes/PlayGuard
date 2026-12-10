@@ -1,4 +1,5 @@
 import asyncio
+from html import escape
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -25,7 +26,7 @@ from app.alerts import (
     snapshot_from_orm_audit,
     snapshot_from_orm_vitals,
 )
-from app.apk_auditor import compute_verdict_and_score, inspect_apk_file
+from app.apk_auditor import SENSITIVE_USER_PERMISSIONS, compute_verdict_and_score, inspect_apk_file
 from app.ai_review import AIReviewError, review_app_evidence
 from app.config import settings
 from app.database import SessionLocal, ensure_schema, get_db
@@ -51,6 +52,8 @@ from app.models import (
     NotificationSettings,
     PlayConsoleConnection,
     PlayPolicyAudit,
+    ReleaseArtifact,
+    StoreListingSnapshot,
     User,
     UserApplication,
 )
@@ -296,6 +299,20 @@ def _persist_policy_audit(
         audit = PlayPolicyAudit(application_id=app_row.id)
         db.add(audit)
         app_row.latest_policy_audit = audit
+
+    listing_fields = ("title", "short_description", "full_description", "default_language", "contact_email", "contact_website", "languages")
+    prior_listing_data = json.loads(audit.listing_json) if audit and audit.listing_json else None
+    latest_listing_data = report.get("listing_summary") or {}
+    prior_listing = {key: prior_listing_data.get(key) for key in listing_fields} if prior_listing_data else None
+    latest_listing = {key: latest_listing_data.get(key) for key in listing_fields}
+    if prior_listing != latest_listing:
+        changed_fields = [key for key in listing_fields if prior_listing and prior_listing.get(key) != latest_listing.get(key)]
+        db.add(StoreListingSnapshot(
+            application_id=app_row.id,
+            listing_json=json.dumps(latest_listing),
+            changed_fields_json=json.dumps(changed_fields),
+            observed_at=now,
+        ))
 
     audit.audited_version_code = report["audited_version_code"]
     audit.apk_inspected = bool(report["apk_inspected"])
@@ -1000,6 +1017,158 @@ async def create_app_from_build(
     return _get_application_with_details(db, item.id, current_user)
 
 
+@app.post("/api/v1/apps/{app_id}/release-preview")
+async def preview_release_build(
+    app_id: int,
+    file: UploadFile = File(...),
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Scan a candidate APK, compare its permissions/SDKs with the last scan, and save metadata only."""
+    require_risk_manager(current_user)
+    require_app_access(db, current_user, app_id)
+    app_row = db.get(Application, app_id)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    if not file.filename or Path(file.filename).suffix.lower() != ".apk":
+        raise HTTPException(status_code=415, detail="Upload a release APK to preview its impact. AAB files are not supported for local inspection.")
+
+    max_upload_bytes = 350 * 1024 * 1024
+    total_bytes = 0
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(prefix=f"playguard-preview-{uuid4().hex}-", suffix=".apk", delete=False) as temp_file:
+            temp_path = Path(temp_file.name)
+            while chunk := await file.read(1024 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > max_upload_bytes:
+                    raise HTTPException(status_code=413, detail="APK exceeds the 350 MB inspection limit.")
+                temp_file.write(chunk)
+        apk_report = inspect_apk_file(temp_path, expected_package=app_row.package_name)
+    except HTTPException:
+        raise
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise HTTPException(status_code=400, detail=f"Could not inspect this APK: {exc}") from exc
+    finally:
+        await file.close()
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+    manifest = apk_report.get("manifest") or {}
+    permissions = sorted(set(manifest.get("permissions") or []))
+    sdks = sorted(set(apk_report.get("detected_sdks") or []))
+    previous = db.scalar(select(ReleaseArtifact).where(ReleaseArtifact.application_id == app_id).order_by(ReleaseArtifact.inspected_at.desc()).limit(1))
+    if previous:
+        previous_report = json.loads(previous.report_json)
+        previous_permissions = set(previous_report.get("permissions") or [])
+        previous_sdks = set(previous_report.get("detected_sdks") or [])
+    elif app_row.latest_policy_audit and app_row.latest_policy_audit.apk_inspected:
+        previous_summary = json.loads(app_row.latest_policy_audit.summary_json or "{}")
+        previous_permissions = set(previous_summary.get("permissions") or [])
+        previous_sdks = set(previous_summary.get("detected_sdks") or [])
+        previous_report = {"version_name": previous_summary.get("version_name"), "permissions": list(previous_permissions), "detected_sdks": list(previous_sdks)}
+    else:
+        previous_report = None
+        previous_permissions = set()
+        previous_sdks = set()
+
+    added_permissions = sorted(set(permissions) - previous_permissions)
+    removed_permissions = sorted(previous_permissions - set(permissions))
+    added_sdks = sorted(set(sdks) - previous_sdks)
+    removed_sdks = sorted(previous_sdks - set(sdks))
+    sensitive_added = [permission for permission in added_permissions if permission.rsplit(".", 1)[-1] in SENSITIVE_USER_PERMISSIONS]
+    findings = apk_report.get("findings") or []
+    verdict, risk_score, counts = compute_verdict_and_score(findings)
+    recommendations = []
+    if sensitive_added:
+        recommendations.append("Review the new sensitive permissions and confirm the Play Console Data safety and permission declarations still match.")
+    if added_sdks:
+        recommendations.append("Review newly detected SDKs for data collection, ads, billing, and Data safety disclosures.")
+    if any(str(f.get("severity", "")).upper() in {"CRITICAL", "HIGH"} for f in findings):
+        recommendations.append("Resolve or explicitly accept the critical/high APK findings before starting a rollout.")
+    if not recommendations:
+        recommendations.append("No new sensitive permissions or SDKs were detected. Compare the release notes and validate the candidate in internal testing.")
+
+    report = {
+        "filename": Path(file.filename).name,
+        "version_code": str(manifest.get("version_code")) if manifest.get("version_code") is not None else None,
+        "version_name": manifest.get("version_name"),
+        "previous_version_name": previous_report.get("version_name") if previous_report else None,
+        "permissions": permissions,
+        "detected_sdks": sdks,
+        "added_permissions": added_permissions,
+        "removed_permissions": removed_permissions,
+        "sensitive_permissions_added": sensitive_added,
+        "added_sdks": added_sdks,
+        "removed_sdks": removed_sdks,
+        "verdict": verdict,
+        "risk_score": risk_score,
+        "counts": counts,
+        "findings": findings,
+        "recommendations": recommendations,
+        "previous_scan_available": previous_report is not None,
+        "binary_retained": False,
+    }
+    db.add(ReleaseArtifact(
+        application_id=app_id,
+        filename=report["filename"],
+        version_code=report["version_code"],
+        version_name=report["version_name"],
+        risk_score=risk_score,
+        verdict=verdict,
+        report_json=json.dumps(report),
+        inspected_at=datetime.now(timezone.utc),
+    ))
+    db.commit()
+    return report
+
+
+@app.get("/api/v1/apps/{app_id}/evidence-pack.html")
+def download_evidence_pack(
+    app_id: int,
+    current_user: User | None = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Download a self-contained, client-ready HTML evidence report for an app."""
+    require_app_access(db, current_user, app_id)
+    app_row = _get_application_with_details(db, app_id, current_user)
+    if app_row is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    audit = app_row.latest_policy_audit
+    summary = json.loads(audit.summary_json) if audit and audit.summary_json else {}
+    findings = json.loads(audit.findings_json) if audit and audit.findings_json else []
+    alerts = list(db.scalars(select(AppAlert).where(AppAlert.application_id == app_id).order_by(AppAlert.created_at.desc()).limit(20)).all())
+    artifacts = list(db.scalars(select(ReleaseArtifact).where(ReleaseArtifact.application_id == app_id).order_by(ReleaseArtifact.inspected_at.desc()).limit(10)).all())
+    listing_changes = list(db.scalars(select(StoreListingSnapshot).where(StoreListingSnapshot.application_id == app_id).order_by(StoreListingSnapshot.observed_at.desc()).limit(10)).all())
+
+    def li(items: list[str]) -> str:
+        return "".join(f"<li>{escape(str(item))}</li>" for item in items) or "<li>None recorded</li>"
+
+    finding_items = [f"{f.get('severity', 'INFO')} · {f.get('title', f.get('rule_id', 'Finding'))}" for f in findings]
+    permission_items = summary.get("permissions") or []
+    sdk_items = summary.get("detected_sdks") or []
+    artifact_items = [f"{a.version_name or 'Unknown version'} ({a.verdict}, risk {a.risk_score}/100) · {a.inspected_at:%Y-%m-%d %H:%M UTC}" for a in artifacts]
+    alert_items = [f"{a.title}: {a.message}" for a in alerts]
+    drift_items = []
+    for row in listing_changes:
+        fields = json.loads(row.changed_fields_json or "[]")
+        drift_items.append(f"{row.observed_at:%Y-%m-%d %H:%M UTC} · changed: {', '.join(fields) if fields else 'Initial listing snapshot'}")
+    risk = audit.risk_score if audit else "Not scanned"
+    verdict = audit.verdict if audit else "Not scanned"
+    app_name = escape(app_row.display_name or app_row.package_name)
+    package = escape(app_row.package_name)
+    html = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>PlayGuard Evidence Pack · {app_name}</title>
+<style>body{{font:15px/1.6 system-ui,-apple-system,Segoe UI,sans-serif;color:#172b45;background:#f3f7fc;margin:0}}main{{max-width:980px;margin:36px auto;padding:0 20px}}header,.card{{background:#fff;border:1px solid #dce6f2;border-radius:16px;padding:24px;margin-bottom:16px}}header{{background:linear-gradient(120deg,#061e2c,#075749);color:#fff}}h1{{margin:0 0 5px}}h2{{font-size:17px;margin:0 0 10px}}.meta{{color:#bfe8dd}}.stats{{display:flex;gap:12px;flex-wrap:wrap}}.stats b{{padding:8px 12px;background:#edf6f4;border-radius:9px}}li{{margin:4px 0}}small{{color:#60728a}}@media print{{body{{background:#fff}}main{{margin:0 auto}}header,.card{{break-inside:avoid}}}}</style>
+<main><header><small>PLAYGUARD · CLIENT EVIDENCE PACK</small><h1>{app_name}</h1><div class="meta">{package} · Generated {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}</div></header>
+<section class="card"><h2>Release readiness</h2><div class="stats"><b>Verdict: {escape(str(verdict))}</b><b>Risk score: {escape(str(risk))}/100</b><b>Current crash rate: {escape(str(app_row.latest_vitals.crash_rate if app_row.latest_vitals else 'Unavailable'))}</b><b>Current ANR rate: {escape(str(app_row.latest_vitals.anr_rate if app_row.latest_vitals else 'Unavailable'))}</b></div><p>Latest PlayGuard scan: {escape(audit.audited_at.strftime('%Y-%m-%d %H:%M UTC') if audit else 'No scan recorded')}.</p></section>
+<section class="card"><h2>Policy and APK findings ({len(findings)})</h2><ul>{li(finding_items)}</ul></section>
+<section class="card"><h2>Detected permissions</h2><ul>{li(permission_items)}</ul></section><section class="card"><h2>Detected SDKs</h2><ul>{li(sdk_items)}</ul></section>
+<section class="card"><h2>Release impact previews</h2><ul>{li(artifact_items)}</ul></section><section class="card"><h2>Store listing drift history</h2><ul>{li(drift_items)}</ul></section><section class="card"><h2>Recent rollout alerts</h2><ul>{li(alert_items)}</ul></section>
+<small>APK files are not retained. Vitals and listing history reflect the most recent successful Play Console watch checks.</small></main></html>"""
+    filename = re.sub(r"[^A-Za-z0-9._-]+", "-", app_row.package_name)
+    return Response(content=html, media_type="text/html; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}-playguard-evidence.html"'})
+
+
 @app.delete("/api/v1/apps/{app_id}", status_code=204)
 def delete_app(
     app_id: int,
@@ -1132,6 +1301,12 @@ def _persist_vitals(
         notify_on_small_changes=cfg.notify_on_small_changes,
     )
     if alert_data is not None:
+        crash_rate = vitals.get("crash_rate")
+        anr_rate = vitals.get("anr_rate")
+        if (crash_rate is not None and crash_rate >= 0.01) or (anr_rate is not None and anr_rate >= 0.02):
+            guidance = "Rollout Guard: pause the staged rollout and investigate this regression before increasing rollout percentage."
+            alert_data["message"] = f"{alert_data['message']} | {guidance}"
+            alert_data["details"] = [*alert_data.get("details", []), guidance]
         return _create_alert_row(db, alert_data, app_row.id, now)
     return None
 

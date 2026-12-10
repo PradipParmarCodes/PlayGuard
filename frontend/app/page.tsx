@@ -173,6 +173,22 @@ type PlayReleaseResult = {
   submitted_for_review: boolean;
 };
 
+type ReleasePreview = {
+  filename: string;
+  version_name: string | null;
+  previous_version_name: string | null;
+  added_permissions: string[];
+  removed_permissions: string[];
+  sensitive_permissions_added: string[];
+  added_sdks: string[];
+  removed_sdks: string[];
+  verdict: string;
+  risk_score: number;
+  findings: PolicyFinding[];
+  recommendations: string[];
+  previous_scan_available: boolean;
+};
+
 type CurrentUser = {
   id: number;
   username: string;
@@ -707,6 +723,10 @@ export default function Home() {
   const [releaseSubmit, setReleaseSubmit] = useState(false);
   const [releaseRollout, setReleaseRollout] = useState("10");
   const [releaseBusy, setReleaseBusy] = useState(false);
+  const [previewFile, setPreviewFile] = useState<File | null>(null);
+  const [previewAppId, setPreviewAppId] = useState("");
+  const [releasePreview, setReleasePreview] = useState<ReleasePreview | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "success" | "warn" | "error"; title: string; detail?: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [checkingAll, setCheckingAll] = useState(false);
@@ -1445,6 +1465,49 @@ export default function Home() {
       setNotice({ kind: "error", title: "Release upload failed", detail: error instanceof Error ? error.message : "Could not upload this release to Google Play." });
     } finally {
       setReleaseBusy(false);
+    }
+  }
+
+  async function handleReleasePreview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const appId = Number(previewAppId || selectedAppId || apps[0]?.id);
+    if (!Number.isFinite(appId) || !previewFile) {
+      setNotice({ kind: "warn", title: "Choose an app and APK", detail: "Upload a candidate APK to compare its permissions, SDKs, and policy findings with the last scan." });
+      return;
+    }
+    setPreviewBusy(true);
+    setReleasePreview(null);
+    setNotice(null);
+    try {
+      const body = new FormData();
+      body.set("file", previewFile);
+      const result = await apiFetchJson<ReleasePreview>(`/api/v1/apps/${appId}/release-preview`, { method: "POST", body });
+      setReleasePreview(result);
+      setNotice({ kind: result.sensitive_permissions_added.length ? "warn" : "success", title: "Release impact preview ready", detail: result.previous_scan_available ? "Compared with the previous scanned release." : "This is the baseline scan; upload the next build to see release-to-release changes." });
+    } catch (e) {
+      setNotice({ kind: "error", title: "Could not preview this release", detail: e instanceof Error ? e.message : "Unknown error" });
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
+
+  async function handleDownloadEvidencePack(appId: number, packageName: string) {
+    try {
+      const headers = new Headers();
+      const token = window.localStorage.getItem("playguard_token");
+      if (token) headers.set("Authorization", `Bearer ${token}`);
+      const response = await fetch(`${API}/api/v1/apps/${appId}/evidence-pack.html`, { headers, cache: "no-store" });
+      if (!response.ok) throw new Error(`Download failed (${response.status})`);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${packageName}-playguard-evidence.html`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+      setNotice({ kind: "success", title: "Evidence pack downloaded", detail: "Share the HTML report with your client or open it to print a PDF." });
+    } catch (e) {
+      setNotice({ kind: "error", title: "Could not download evidence pack", detail: e instanceof Error ? e.message : "Unknown error" });
     }
   }
 
@@ -3826,6 +3889,21 @@ export default function Home() {
               <div className="releaseUploadFooter"><p>PlayGuard sends the AAB to Google Play and removes its temporary server copy afterward. This upload does not scan the AAB; review the app’s risk report before submitting. New apps still need initial setup in Play Console.</p><button type="submit" className="btn btnPrimary" disabled={releaseBusy || apps.length === 0 || !releaseFile}>{releaseBusy ? "Uploading to Google Play…" : releaseSubmit ? "Upload & submit release" : "Upload & save draft"}</button></div>
             </form>}
 
+            {currentUser.role === "master_admin" && <div className="releaseUploadPanel impactPreviewPanel">
+              <div className="releaseUploadIntro"><div><h4>Release impact preview</h4><p>Scan a candidate APK before publishing. PlayGuard compares permissions and SDKs with the previous scan and keeps scan metadata only.</p></div></div>
+              <form className="releasePreviewForm" onSubmit={(event) => void handleReleasePreview(event)}>
+                <label>App<select className="input" required value={previewAppId || String(selectedAppId ?? apps[0]?.id ?? "")} onChange={(event) => setPreviewAppId(event.target.value)}><option value="" disabled>Select app</option>{apps.map((app) => <option key={app.id} value={app.id}>{app.display_name || app.package_name} · {app.package_name}</option>)}</select></label>
+                <label className="releaseFileField">Candidate APK<input type="file" accept=".apk,application/vnd.android.package-archive" onChange={(event) => { setPreviewFile(event.target.files?.[0] ?? null); setReleasePreview(null); }} /><small>{previewFile ? `${previewFile.name} · ${(previewFile.size / (1024 * 1024)).toFixed(1)} MB` : "APK file · up to 350 MB"}</small></label>
+                <button type="submit" className="btn btnPrimary" disabled={previewBusy || !previewFile || apps.length === 0}>{previewBusy ? "Scanning candidate…" : "Preview release impact"}</button>
+              </form>
+              {releasePreview && <div className="impactPreviewResult">
+                <div className="impactPreviewHeading"><div><strong>{releasePreview.version_name || releasePreview.filename}</strong><span>{releasePreview.previous_scan_available ? `Compared with ${releasePreview.previous_version_name || "previous scan"}` : "Saved as the first baseline scan"}</span></div><span className={`pill ${releasePreview.risk_score >= 50 ? "pillBlock" : releasePreview.risk_score >= 15 ? "pillWarn" : "pillPass"}`}>{releasePreview.verdict} · {releasePreview.risk_score}/100</span></div>
+                {!releasePreview.previous_scan_available && <p>Upload the next APK to see exact changes from this build.</p>}
+                <div className="impactDiffGrid"><div><b>Added permissions</b><span>{releasePreview.added_permissions.length ? releasePreview.added_permissions.join(", ") : "None"}</span></div><div><b>Removed permissions</b><span>{releasePreview.removed_permissions.length ? releasePreview.removed_permissions.join(", ") : "None"}</span></div><div><b>New sensitive permissions</b><span>{releasePreview.sensitive_permissions_added.length ? releasePreview.sensitive_permissions_added.join(", ") : "None"}</span></div><div><b>SDK changes</b><span>Added: {releasePreview.added_sdks.length ? releasePreview.added_sdks.join(", ") : "none"}; removed: {releasePreview.removed_sdks.length ? releasePreview.removed_sdks.join(", ") : "none"}</span></div><div><b>Findings</b><span>{releasePreview.findings.length} · {releasePreview.findings.filter((finding) => ["CRITICAL", "HIGH"].includes(finding.severity.toUpperCase())).length} critical/high</span></div></div>
+                <ul>{releasePreview.recommendations.map((item) => <li key={item}>{item}</li>)}</ul>
+              </div>}
+            </div>}
+
             <div className="cardGrid">
               {apps.map((app) => {
                 const audit = app.latest_policy_audit;
@@ -3848,6 +3926,7 @@ export default function Home() {
                         {checkingAppId === app.id ? "Checking…" : "Refresh"}
                       </button>
                     </div>
+                    <div className="releaseCardActions"><button type="button" className="btn btnSecondary btnSm" onClick={() => void handleDownloadEvidencePack(app.id, app.package_name)}>Download evidence pack</button></div>
 
                     {!audit ? (
                       <p className="oneLine">Not checked yet.</p>
@@ -3881,6 +3960,7 @@ export default function Home() {
                         <div>
                           <strong>Support Email:</strong> {audit.listing_summary.contact_email ?? "Missing"}
                         </div>
+                        {app.latest_vitals && ((app.latest_vitals.crash_rate ?? 0) >= 0.01 || (app.latest_vitals.anr_rate ?? 0) >= 0.02) && <div className="rolloutGuardNotice"><strong>Rollout Guard recommends pausing rollout.</strong> Current crash or ANR rate is elevated; investigate the latest issues before increasing rollout percentage.</div>}
                       </div>
                     )}
                   </article>

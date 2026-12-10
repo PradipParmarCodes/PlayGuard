@@ -199,6 +199,34 @@ class PlayPolicyAudit(Base):
     application: Mapped[Application] = relationship("Application", back_populates="latest_policy_audit")
 
 
+class ReleaseArtifact(Base):
+    """Metadata-only history of locally inspected release APKs."""
+
+    __tablename__ = "release_artifacts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    application_id: Mapped[int] = mapped_column(Integer, ForeignKey("applications.id", ondelete="CASCADE"), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    version_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    risk_score: Mapped[int] = mapped_column(Integer, default=0)
+    verdict: Mapped[str] = mapped_column(String(30))
+    report_json: Mapped[str] = mapped_column(Text)
+    inspected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+class StoreListingSnapshot(Base):
+    """Store listing versions observed by the scheduled Play Console watch."""
+
+    __tablename__ = "store_listing_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    application_id: Mapped[int] = mapped_column(Integer, ForeignKey("applications.id", ondelete="CASCADE"), index=True)
+    listing_json: Mapped[str] = mapped_column(Text)
+    changed_fields_json: Mapped[str] = mapped_column(Text, default="[]")
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
 class AppAlert(Base):
     """Risk-color-coded notification recorded whenever any Play Console or build change is detected."""
 

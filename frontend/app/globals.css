@@ -2696,6 +2696,24 @@ html, body { background: var(--security-canvas); }
 .releaseUploadFooter { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
 .releaseUploadFooter p { max-width: 780px; margin: 0; color: #66778b; font-size: 12px; line-height: 1.55; }
 .releaseUploadFooter .btn { flex: 0 0 auto; }
+.impactPreviewPanel { margin-top: 22px; }
+.releasePreviewForm { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(220px, 1.3fr) auto; align-items: end; gap: 14px; }
+.releasePreviewForm > label { display: grid; gap: 6px; color: #526782; font-size: 12px; font-weight: 700; }
+.releasePreviewForm .releaseFileField input { min-width: 0; padding: 8px; border: 1px dashed #b8cbdc; border-radius: 10px; background: rgba(255,255,255,.76); }
+.releasePreviewForm small { color: #71839a; font-weight: 500; }
+.impactPreviewResult { display: grid; gap: 12px; padding: 16px; border: 1px solid #d8e7e4; border-radius: 14px; background: rgba(255,255,255,.8); }
+.impactPreviewHeading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.impactPreviewHeading > div { display: grid; gap: 2px; }
+.impactPreviewHeading span:not(.pill) { color: #6a7e96; font-size: 12px; }
+.impactPreviewResult p { margin: 0; color: #61738f; font-size: 13px; }
+.impactPreviewResult ul { margin: 0; padding-left: 20px; color: #425873; font-size: 13px; }
+.impactDiffGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.impactDiffGrid > div { display: grid; gap: 4px; min-width: 0; padding: 10px 12px; border-radius: 10px; background: #f3f7fc; }
+.impactDiffGrid b { color: #60758e; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.impactDiffGrid span { color: #233a56; font-size: 13px; overflow-wrap: anywhere; }
+.releaseCardActions { display: flex; justify-content: flex-end; }
+.rolloutGuardNotice { margin-top: 8px; padding: 10px 12px; border: 1px solid #f0d8a9; border-radius: 10px; color: #895710; background: #fff7e7; }
+@media (max-width: 720px) { .releasePreviewForm { grid-template-columns: 1fr; } .releasePreviewForm > button { width: 100%; } .impactDiffGrid { grid-template-columns: 1fr; } .impactPreviewHeading { align-items: flex-start; flex-direction: column; } }
 @media (max-width: 1250px) {
   .topbar { align-items: flex-start; flex-direction: column; }
   .topbarRight { justify-content: flex-start; }
