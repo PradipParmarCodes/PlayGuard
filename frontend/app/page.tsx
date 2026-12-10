@@ -189,6 +189,7 @@ type BillingPayment = {
   amount: number;
   paid: boolean;
   paid_on: string | null;
+  usd_to_inr: number | null;
   note: string | null;
 };
 
@@ -204,12 +205,14 @@ type BillingRecord = {
   first_live_paid_amount: number | null;
   first_live_paid: boolean;
   first_live_paid_on: string | null;
+  first_live_usd_to_inr: number | null;
   currency: string;
   notes: string | null;
   current_week_start: string | null;
   current_week_paid: boolean;
   current_week_amount: number;
   current_week_paid_on: string | null;
+  current_week_usd_to_inr: number | null;
   current_week_note: string | null;
   recent_payments: BillingPayment[];
 };
@@ -222,6 +225,7 @@ type BillingSummary = {
   weekly_unpaid_total: number;
   first_live_paid_count: number;
   first_live_paid_total: number;
+  usd_to_inr_rate: number;
 };
 
 type BillingDraft = {
@@ -234,18 +238,23 @@ type BillingDraft = {
   notes: string;
 };
 
-function billingTotalsByCurrency(records: BillingRecord[], kind: "paid" | "unpaid" | "firstLive"): string {
-  const totals = new Map<string, number>();
+function billingTotalsByCurrency(records: BillingRecord[], kind: "paid" | "unpaid" | "firstLive", currentRate: number): string {
+  const totals = new Map<string, number>([["INR", 0]]);
   for (const record of records) {
     if (record.transfer_only && kind !== "firstLive") continue;
     if (kind === "paid" && !record.current_week_paid) continue;
     if (kind === "unpaid" && record.current_week_paid) continue;
     if (kind === "firstLive" && !record.first_live_paid) continue;
     const amount = kind === "paid" ? record.current_week_amount : kind === "unpaid" ? record.weekly_amount || 0 : record.first_live_paid_amount || 0;
-    const currency = record.currency || "USD";
-    totals.set(currency, (totals.get(currency) || 0) + amount);
+    const rate = kind === "paid"
+      ? record.current_week_usd_to_inr
+      : kind === "firstLive" ? record.first_live_usd_to_inr : null;
+    const rupeeAmount = record.currency === "USD"
+      ? amount * (rate || currentRate)
+      : amount;
+    totals.set("INR", (totals.get("INR") || 0) + rupeeAmount);
   }
-  return [...totals].map(([currency, amount]) => `${currency} ${amount.toFixed(2)}`).join(" · ") || "—";
+  return `₹ ${(totals.get("INR") || 0).toFixed(2)}`;
 }
 
 type PlayConsoleStatus = {
@@ -619,6 +628,7 @@ export default function Home() {
   const [savingAccess, setSavingAccess] = useState(false);
   const [billingRecords, setBillingRecords] = useState<BillingRecord[]>([]);
   const [billingClientName, setBillingClientName] = useState("");
+  const [billingAddCurrency, setBillingAddCurrency] = useState("INR");
   const [billingAddTransferOnly, setBillingAddTransferOnly] = useState(false);
   const [billingAppIds, setBillingAppIds] = useState<number[]>([]);
   const [billingAdding, setBillingAdding] = useState(false);
@@ -757,12 +767,13 @@ export default function Home() {
         const saved = await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${appId}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ client_name: clientName, transfer_only: billingAddTransferOnly }),
+          body: JSON.stringify({ client_name: clientName, transfer_only: billingAddTransferOnly, currency: billingAddCurrency }),
         });
         setBillingAppIds((ids) => ids.filter((id) => id !== appId));
         setBillingRecords((records) => [...records.filter((record) => record.application_id !== appId), saved]);
       }
       setBillingClientName("");
+      setBillingAddCurrency("INR");
       setBillingAddTransferOnly(false);
       setShowBillingAppAdd(false);
       await loadBilling();
@@ -2949,6 +2960,7 @@ export default function Home() {
                   onClick={() => {
                     if (showBillingAppAdd) {
                       setBillingClientName("");
+                      setBillingAddCurrency("INR");
                       setBillingAppIds([]);
                       setBillingAddTransferOnly(false);
                     }
@@ -2979,6 +2991,13 @@ export default function Home() {
                           <option value="transfer">Transfer only</option>
                         </select>
                       </label>
+                      <label className="billingClientSelect">
+                        Currency
+                        <select className="input" value={billingAddCurrency} onChange={(event) => setBillingAddCurrency(event.target.value)} disabled={billingAdding}>
+                          <option value="INR">INR · ₹</option>
+                          <option value="USD">USD · $</option>
+                        </select>
+                      </label>
                     </div>
                     <fieldset className="billingAppPicker" disabled={billingAdding}>
                       <legend>Apps to add</legend>
@@ -3004,9 +3023,9 @@ export default function Home() {
             {billingSummary && (
               <div className="billingSummaryGrid">
                 <div className="billingSummaryCard"><small>Apps in billing</small><strong>{billingSummary.app_count}</strong></div>
-                <div className="billingSummaryCard paidSummary"><small>Paid this week · {billingSummary.paid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "paid")}</strong></div>
-                <div className="billingSummaryCard dueSummary"><small>Unpaid this week · {billingSummary.unpaid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "unpaid")}</strong></div>
-                <div className="billingSummaryCard liveSummary"><small>First live paid · {billingSummary.first_live_paid_count}</small><strong>{billingTotalsByCurrency(billingRecords, "firstLive")}</strong></div>
+                <div className="billingSummaryCard paidSummary"><small>Paid this week · {billingSummary.paid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "paid", billingSummary.usd_to_inr_rate)}</strong></div>
+                <div className="billingSummaryCard dueSummary"><small>Unpaid this week · {billingSummary.unpaid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "unpaid", billingSummary.usd_to_inr_rate)}</strong></div>
+                <div className="billingSummaryCard liveSummary"><small>First live paid · {billingSummary.first_live_paid_count}</small><strong>{billingTotalsByCurrency(billingRecords, "firstLive", billingSummary.usd_to_inr_rate)}</strong></div>
               </div>
             )}
 
@@ -3060,7 +3079,7 @@ export default function Home() {
                                   </label>
                                   {!draft.transfer_only && <label>Weekly amount<input className="input" type="number" min="0" step="any" value={draft.weekly_amount} onChange={(e) => updateBillingDraft(record.application_id, "weekly_amount", e.target.value)} placeholder="0.00" /></label>}
                                   <label>{draft.transfer_only ? "Live amount" : "First live amount"}<input className="input" type="number" min="0" step="any" value={draft.first_live_paid_amount} onChange={(e) => updateBillingDraft(record.application_id, "first_live_paid_amount", e.target.value)} placeholder="0.00" /></label>
-                                  <label>Currency<input className="input" maxLength={8} value={draft.currency} onChange={(e) => updateBillingDraft(record.application_id, "currency", e.target.value)} placeholder="USD" /></label>
+                                  <label>Currency<select className="input" value={draft.currency} onChange={(e) => updateBillingDraft(record.application_id, "currency", e.target.value)}><option value="INR">INR · ₹</option><option value="USD">USD · $</option></select></label>
                                   <label className="billingNotesField">Notes<textarea className="input" rows={3} value={draft.notes} onChange={(e) => updateBillingDraft(record.application_id, "notes", e.target.value)} placeholder="Client reminders or billing terms" /></label>
                                 </fieldset>
                                 <div className="billingActions">

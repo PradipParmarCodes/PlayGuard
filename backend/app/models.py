@@ -57,6 +57,7 @@ class ClientBillingProfile(Base):
     first_live_paid_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     first_live_paid: Mapped[bool] = mapped_column(Boolean, default=False)
     first_live_paid_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    first_live_usd_to_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -89,6 +90,7 @@ class ClientPayment(Base):
     amount: Mapped[float] = mapped_column(Float, default=0)
     paid: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     paid_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    usd_to_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)

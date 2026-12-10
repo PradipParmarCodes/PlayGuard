@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 import zipfile
+import httpx
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -522,6 +523,21 @@ def _list_applications(db: Session, user: User | None = None) -> list[Applicatio
 _BILLING_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
+def _usd_to_inr_rate() -> float:
+    try:
+        response = httpx.get(
+            "https://api.frankfurter.dev/v1/latest?base=USD&symbols=INR",
+            timeout=5,
+        )
+        response.raise_for_status()
+        rate = float(response.json()["rates"]["INR"])
+        if rate <= 0:
+            raise ValueError("The exchange rate must be positive.")
+        return rate
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Could not retrieve the USD to INR rate. Try again shortly.") from exc
+
+
 def _billing_today() -> date:
     return datetime.now(_BILLING_TIMEZONE).date()
 
@@ -576,12 +592,14 @@ def _billing_record(
         first_live_paid_amount=profile.first_live_paid_amount if profile else None,
         first_live_paid=bool(profile and profile.first_live_paid),
         first_live_paid_on=profile.first_live_paid_on if profile else None,
+        first_live_usd_to_inr=profile.first_live_usd_to_inr if profile else None,
         currency=profile.currency if profile else "USD",
         notes=profile.notes if profile else None,
         current_week_start=None if transfer_only else week_start,
         current_week_paid=bool(current_payment and current_payment.paid),
         current_week_amount=current_payment.amount if current_payment else 0,
         current_week_paid_on=current_payment.paid_on if current_payment else None,
+        current_week_usd_to_inr=current_payment.usd_to_inr if current_payment else None,
         current_week_note=current_payment.note if current_payment else None,
         recent_payments=[
             BillingPaymentRead.model_validate(item)
@@ -771,6 +789,14 @@ def billing_summary(
     paid_week = [item for item in weekly_records if item.current_week_paid]
     unpaid_week = [item for item in weekly_records if not item.current_week_paid]
     first_paid = [item for item in records if item.first_live_paid]
+    needs_current_rate = any(
+        record.currency == "USD" and (
+            (not record.transfer_only and not record.current_week_paid and record.weekly_amount is not None)
+            or (record.first_live_paid and record.first_live_usd_to_inr is None)
+            or (record.current_week_paid and record.current_week_usd_to_inr is None)
+        )
+        for record in records
+    )
     return BillingSummaryRead(
         app_count=len(records),
         paid_this_week_count=len(paid_week),
@@ -779,6 +805,7 @@ def billing_summary(
         weekly_unpaid_total=sum(item.weekly_amount or 0 for item in unpaid_week),
         first_live_paid_count=len(first_paid),
         first_live_paid_total=sum(item.first_live_paid_amount or 0 for item in first_paid),
+        usd_to_inr_rate=_usd_to_inr_rate() if needs_current_rate else 0,
     )
 
 
@@ -806,9 +833,15 @@ def update_billing_profile(
         profile.transfer_only = payload.transfer_only
     profile.weekly_amount = None if profile.transfer_only else payload.weekly_amount
     profile.first_live_paid_amount = payload.first_live_paid_amount
+    profile.currency = payload.currency.strip().upper()
     profile.first_live_paid = payload.first_live_paid
     profile.first_live_paid_on = payload.first_live_paid_on if payload.first_live_paid else None
-    profile.currency = payload.currency.strip().upper()
+    if not payload.first_live_paid:
+        profile.first_live_usd_to_inr = None
+    elif profile.currency == "USD" and profile.first_live_paid_on and profile.first_live_usd_to_inr is None:
+        profile.first_live_usd_to_inr = _usd_to_inr_rate()
+    elif profile.currency == "INR":
+        profile.first_live_usd_to_inr = None
     profile.notes = payload.notes.strip() if payload.notes else None
     db.commit()
     db.refresh(profile)
@@ -855,6 +888,7 @@ def update_billing_payment(
     payment.amount = payload.amount
     payment.paid = payload.paid
     payment.paid_on = payload.paid_on if payload.paid else None
+    payment.usd_to_inr = _usd_to_inr_rate() if payload.paid and profile.currency == "USD" else None
     payment.note = payload.note.strip() if payload.note else None
     db.commit()
     db.refresh(profile)
