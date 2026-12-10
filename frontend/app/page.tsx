@@ -1859,8 +1859,8 @@ export default function Home() {
 
   const pageTitle: Record<NavTab, { title: string; sub: string }> = {
     overview: {
-      title: "Release Safety Command Center",
-      sub: "Release health across your apps.",
+      title: "App dashboard",
+      sub: "Select an app to see its release, policy, growth, and health details.",
     },
     analytics: {
       title: "Reports",
@@ -2017,99 +2017,76 @@ export default function Home() {
         )}
 
         {activeTab === "overview" && (() => {
-          const avgRisk =
-            apps.length > 0
-              ? Math.round(
-                  apps.reduce((sum, item) => sum + (item.latest_policy_audit?.risk_score ?? 0), 0) / apps.length
-                )
-              : 0;
-          const readinessPct = Math.max(0, Math.min(100, 100 - avgRisk));
-          const ringCirc = 2 * Math.PI * 34;
-          const ringOffset = ringCirc * (1 - readinessPct / 100);
-          const ringColor = readinessPct >= 80 ? "#34d399" : readinessPct >= 55 ? "#fbbf24" : "#f87171";
+          const app = selectedApp;
+          const audit = app?.latest_policy_audit ?? null;
+          const vitals = app?.latest_vitals ?? null;
+          const store = audit?.listing_summary.public_store;
+          const risk = riskMeta(audit);
+          const report = app ? reportsData?.apps.find((item) => item.application_id === app.id) : null;
+          const priorityFindings = sortedActionableFindings(audit).slice(0, 3);
+          const appAlerts = app ? alerts.filter((item) => item.application_id === app.id).slice(0, 4) : [];
+          const countries = audit?.listing_summary.country_availability;
+          const rolloutWarning = Boolean(vitals && ((vitals.crash_rate ?? 0) >= 0.01 || (vitals.anr_rate ?? 0) >= 0.02));
 
           return (
             <>
-              <div className="execHero">
-                <div className="donutWrap" title={`Account Policy Readiness: ${readinessPct}%`}>
-                  <svg width="84" height="84" viewBox="0 0 84 84">
-                    <circle cx="42" cy="42" r="34" fill="none" stroke="rgba(255,255,255,0.16)" strokeWidth="7" />
-                    <circle
-                      cx="42"
-                      cy="42"
-                      r="34"
-                      fill="none"
-                      stroke={ringColor}
-                      strokeWidth="7"
-                      strokeLinecap="round"
-                      strokeDasharray={ringCirc.toFixed(1)}
-                      strokeDashoffset={ringOffset.toFixed(1)}
-                      transform="rotate(-90 42 42)"
-                    />
-                  </svg>
-                  <div className="donutCenter">
-                    <strong>{readinessPct}%</strong>
-                    <small>Ready</small>
+              <section className="panel appDashboardPanel">
+                {app ? <>
+                  <div className="appDashboardTop">
+                    <div className="appDashboardIdentity">
+                      {store?.icon_url ? <img className="appDashboardIcon" src={store.icon_url} alt="" /> : <div className="appDashboardIcon appDashboardIconFallback">{(app.display_name || app.package_name).slice(0, 1).toUpperCase()}</div>}
+                      <div><span className="appDashboardEyebrow">APP DASHBOARD</span><h2>{app.display_name || app.package_name}</h2><p>{app.package_name}{audit?.audited_at ? ` · Checked ${new Date(audit.audited_at).toLocaleString()}` : " · Not checked yet"}</p></div>
+                    </div>
+                    <div className="appDashboardControls noPrint">
+                      <label className="appSelectLabel"><span>Viewing app</span><select className="input" value={app.id} onChange={(event) => { const next = apps.find((item) => item.id === Number(event.target.value)); if (next) { setSelectedAppId(next.id); setReportsPkg(next.package_name); } }} aria-label="Select app dashboard">{apps.map((item) => <option key={item.id} value={item.id}>{item.display_name || item.package_name}</option>)}</select></label>
+                      {store?.public_live && <a className="btn btnSecondary btnSm" href={`https://play.google.com/store/apps/details?id=${encodeURIComponent(app.package_name)}`} target="_blank" rel="noreferrer">Open Store ↗</a>}
+                      <button type="button" className="btn btnGhost btnSm" disabled={checkingAppId === app.id || checkingAll} onClick={() => void handleCheckSingleApp(app.id)}>{checkingAppId === app.id ? "Checking…" : "Refresh app"}</button>
+                      <button type="button" className="btn btnPrimary btnSm" onClick={() => void handleDownloadEvidencePack(app.id, app.package_name)}>Evidence pack</button>
+                    </div>
                   </div>
-                </div>
 
-                <div>
-                  <h2>Portfolio health</h2>
-                  <p>
-                    {highRiskCount > 0
-                      ? `${highRiskCount} app(s) have high policy risk and ${mediumCount} need adjustments before release.`
-                      : mediumCount > 0
-                      ? `0 high-risk blockers — ${mediumCount} app(s) have recommended improvements before scaling.`
-                      : apps.length === 0 ? "Connect apps to begin." : "No current blockers found in scanned apps."}
-                  </p>
-                  <div className="execStatPills">
-                    <span className="execPill">{apps.length} Apps</span>
-                    <span className="execPill">{reportsData?.totals.published_apps ?? 0} Live on Store</span>
+                  <div className="appDashboardMetrics">
+                    <article className="appDashboardMetric"><span>Policy risk</span><strong className={risk.textCls}>{audit ? `${risk.score}/100` : "Not scanned"}</strong><small>{risk.label}</small></article>
+                    <article className="appDashboardMetric"><span>Store reach</span><strong>{report?.downloads_badge ?? store?.downloads_badge ?? (store?.public_live ? "Live" : "Unpublished")}</strong><small>{store?.public_live ? "Google Play listing" : "No public listing"}</small></article>
+                    <article className="appDashboardMetric"><span>Daily active users</span><strong>{report?.daily_active_users == null ? "—" : report.is_privacy_floored ? `≤ ${report.daily_active_users}` : report.daily_active_users.toLocaleString()}</strong><small>{vitals?.distinct_users == null ? "Latest Play vitals" : `${vitals.distinct_users} users in latest vitals`}</small></article>
+                    <article className="appDashboardMetric"><span>Crash · ANR</span><strong>{formatPercent(vitals?.crash_rate)} · {formatPercent(vitals?.anr_rate)}</strong><small>{vitals?.open_error_issues ?? 0} open error issues</small></article>
+                    <article className="appDashboardMetric"><span>New users · 30 days</span><strong>{report?.new_users_period == null ? "—" : report.new_users_period.toLocaleString()}</strong><small>{report?.downloads_period == null ? "Bulk reporting may be unavailable" : `${report.downloads_period.toLocaleString()} downloads in period`}</small></article>
                   </div>
-                </div>
 
-                <div className="heroShield" aria-hidden="true"><span>✓</span></div>
+                  {rolloutWarning && <div className="appDashboardRollout"><strong>Rollout Guard recommends pausing rollout.</strong><span>Crash or ANR rate is elevated. Investigate recent issues before increasing the rollout percentage.</span><button type="button" className="btn btnSecondary btnSm" onClick={() => setActiveTab("vitals")}>Review vitals</button></div>}
 
-                <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-end" }} className="noPrint">
-                  <button type="button" className="btn btnPrimary btnSm" onClick={() => setActiveTab("analytics")}>
-                    View reports
-                  </button>
-                  <button type="button" className="btn btnGhost btnSm" onClick={() => void handleCopyPortfolioSummary()}>
-                    {copiedSummary ? "Copied" : "Copy summary"}
-                  </button>
-                </div>
-              </div>
+                  <div className="appDashboardGrid">
+                    <article className="appDashboardCard">
+                      <div className="appDashboardCardHead"><div><span className="appDashboardEyebrow">RELEASE</span><h3>Release &amp; store status</h3></div><button type="button" className="btn btnGhost btnSm" onClick={() => setActiveTab("releases")}>Open releases →</button></div>
+                      <div className="appDashboardFacts"><div><span>Listing</span><strong>{store?.public_live ? "Live on Google Play" : "Not publicly live"}</strong></div><div><span>Rating</span><strong>{store?.rating_value ? `★ ${store.rating_value.toFixed(1)} · ${store.rating_count ?? 0} reviews` : "No public rating"}</strong></div><div><span>Target countries</span><strong>{countries ? `${countries.country_count} countries${countries.rest_of_world ? " · Worldwide" : ""}` : "Not available"}</strong></div><div><span>Release tracks</span><strong>{audit?.tracks.length ? audit.tracks.map((track) => `${track.track}: ${humanTrackStatus(track.status).label}${track.version_codes.length ? ` · v${track.version_codes.join(", ")}` : ""}`).join("; ") : "No track data"}</strong></div></div>
+                      {audit?.listing_summary.title && <div className="appDashboardListing"><span>Store title</span><strong>{audit.listing_summary.title}</strong><p>{audit.listing_summary.short_description || "No short description saved."}</p></div>}
+                    </article>
 
-              <div className="metrics">
-                <div className="metric">
-                  <span>Live Store Tier</span>
-                  <strong>{reportsData ? `${reportsData.totals.public_downloads_floor}+` : "—"}</strong>
-                </div>
-                <div className="metric">
-                  <span>Daily Active Users</span>
-                  <strong>
-                    {reportsData
-                      ? reportsData.totals.is_privacy_floored
-                        ? `≤${reportsData.totals.active_users_latest}`
-                        : reportsData.totals.active_users_latest.toLocaleString()
-                      : "—"}
-                  </strong>
-                </div>
-                <div className="metric metricGood">
-                  <span>Safe Apps</span>
-                  <strong>{safeCount}</strong>
-                </div>
-                <div className="metric metricBad">
-                  <span>High Risk / Review</span>
-                  <strong>{highRiskCount + mediumCount}</strong>
-                </div>
-              </div>
+                    <article className="appDashboardCard">
+                      <div className="appDashboardCardHead"><div><span className="appDashboardEyebrow">POLICY</span><h3>Priority actions</h3></div><button type="button" className="btn btnGhost btnSm" onClick={() => openAppChanges(app.id)}>Full review →</button></div>
+                      {!audit ? <div className="appDashboardEmpty"><p>This app has not been scanned yet.</p><button type="button" className="btn btnPrimary btnSm" disabled={checkingAll || checkingAppId === app.id} onClick={() => void handleCheckSingleApp(app.id)}>{checkingAppId === app.id ? "Checking…" : "Run first check"}</button></div> : priorityFindings.length ? <div className="appDashboardFindingList">{priorityFindings.map((finding) => <div className="appDashboardFinding" key={finding.rule_id}><span className={`pill ${finding.severity === "CRITICAL" || finding.severity === "HIGH" ? "pillWarn" : "pillBlue"}`}>{finding.severity}</span><div><strong>{finding.title}</strong><p>{finding.remediation}</p></div></div>)}</div> : <div className="appDashboardEmpty appDashboardSuccess"><strong>✓ No open priority policy actions</strong><p>The latest scan did not find any actionable policy issues.</p></div>}
+                      {audit && <div className="appDashboardCheckRow"><span>Play policy: <b>{audit.verdict.replaceAll("_", " ")}</b></span><span>Build: <b>{audit.audited_version_code ? `v${audit.audited_version_code}` : "No version"}</b></span><span>Target SDK: <b>{audit.summary.target_sdk ?? "—"}</b></span></div>}
+                    </article>
+
+                    <article className="appDashboardCard">
+                      <div className="appDashboardCardHead"><div><span className="appDashboardEyebrow">BUILD PROFILE</span><h3>Permissions &amp; SDKs</h3></div><button type="button" className="btn btnGhost btnSm" onClick={() => setActiveTab("policy")}>Inspect →</button></div>
+                      <div className="appDashboardTokenBlock"><span>Permissions · {audit?.summary.permissions.length ?? 0}</span><div>{audit?.summary.permissions.slice(0, 7).map((permission) => <span className={`appDashboardToken ${audit.summary.sensitive_permissions.includes(permission) ? "appDashboardTokenSensitive" : ""}`} key={permission}>{permission.split(".").pop()}</span>)}{(audit?.summary.permissions.length ?? 0) > 7 && <span className="appDashboardToken">+{(audit?.summary.permissions.length ?? 0) - 7} more</span>}{!audit?.summary.permissions.length && <small>No APK permission scan yet</small>}</div></div>
+                      <div className="appDashboardTokenBlock"><span>Detected SDKs · {audit?.summary.detected_sdks.length ?? 0}</span><div>{audit?.summary.detected_sdks.slice(0, 5).map((sdk) => <span className="appDashboardToken appDashboardTokenSdk" key={sdk}>{sdk}</span>)}{!audit?.summary.detected_sdks.length && <small>No SDK scan data yet</small>}</div></div>
+                    </article>
+
+                    <article className="appDashboardCard">
+                      <div className="appDashboardCardHead"><div><span className="appDashboardEyebrow">RECENT ACTIVITY</span><h3>App alerts</h3></div><button type="button" className="btn btnGhost btnSm" onClick={() => setActiveTab("alerts")}>All activity →</button></div>
+                      {appAlerts.length ? <div className="appDashboardActivityList">{appAlerts.map((alert) => <button type="button" key={alert.id} onClick={() => openAppChanges(app.id)}><span className={`activityDot activityDot-${alert.color}`} /><span><strong>{alert.title}</strong><small>{alert.message}</small></span><time>{new Date(alert.created_at).toLocaleDateString()}</time></button>)}</div> : <div className="appDashboardEmpty"><p>No recent alerts for this app.</p><small>{vitals?.fetched_at ? `Vitals last fetched ${new Date(vitals.fetched_at).toLocaleString()}` : "Run a check to start monitoring changes."}</small></div>}
+                    </article>
+                  </div>
+                </> : <div className="appDashboardNoApp"><span className="appDashboardEyebrow">APP DASHBOARD</span><h2>{loading ? "Loading your apps…" : "No apps assigned yet"}</h2><p>{loading ? "Your app details will appear here." : "Connect a Play Console app or ask your administrator to assign one to your account."}</p>{currentUser.role === "master_admin" && !loading && <button type="button" className="btn btnPrimary" onClick={() => void handleCheckAllApps()}>Find apps</button>}</div>}
+              </section>
 
               <section className="panel overviewPortfolioPanel">
                 <div className="panelHead">
                   <div>
-                    <h3>Apps Portfolio &amp; Pre-Launch Readiness</h3>
-                    <p>Live store icons, install tiers, launch checklist indicators, and instant policy fixes.</p>
+                    <h3>All apps</h3>
+                    <p>Choose another app to switch the dashboard, or open its policy review.</p>
                   </div>
                   <div className="portfolioTools">
                     {(["all", "live", "in_review", "safe"] as const).map((filter) => (
