@@ -2506,6 +2506,9 @@ html, body { background: var(--security-canvas); }
   gap: 8px;
   margin: 0 0 16px;
 }
+.billingTotalsCurrency { display: flex; justify-content: flex-end; align-items: center; gap: 6px; margin: 0 0 8px; color: #687e96; font-size: 12px; font-weight: 700; }
+.billingTotalsCurrency button { min-height: 30px; padding: 4px 10px; border: 1px solid #dce7f1; border-radius: 999px; background: #fff; color: #36516f; font: inherit; cursor: pointer; }
+.billingTotalsCurrency button.active { border-color: #0ba78c; background: #e9faf5; color: #087b68; }
 .billingSummaryCard {
   display: grid;
   gap: 3px;

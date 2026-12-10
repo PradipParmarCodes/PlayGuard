@@ -789,14 +789,6 @@ def billing_summary(
     paid_week = [item for item in weekly_records if item.current_week_paid]
     unpaid_week = [item for item in weekly_records if not item.current_week_paid]
     first_paid = [item for item in records if item.first_live_paid]
-    needs_current_rate = any(
-        record.currency == "USD" and (
-            (not record.transfer_only and not record.current_week_paid and record.weekly_amount is not None)
-            or (record.first_live_paid and record.first_live_usd_to_inr is None)
-            or (record.current_week_paid and record.current_week_usd_to_inr is None)
-        )
-        for record in records
-    )
     return BillingSummaryRead(
         app_count=len(records),
         paid_this_week_count=len(paid_week),
@@ -805,7 +797,7 @@ def billing_summary(
         weekly_unpaid_total=sum(item.weekly_amount or 0 for item in unpaid_week),
         first_live_paid_count=len(first_paid),
         first_live_paid_total=sum(item.first_live_paid_amount or 0 for item in first_paid),
-        usd_to_inr_rate=_usd_to_inr_rate() if needs_current_rate else 0,
+        usd_to_inr_rate=_usd_to_inr_rate() if records else 0,
     )
 
 

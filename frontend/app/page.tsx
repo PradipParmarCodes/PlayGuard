@@ -238,8 +238,13 @@ type BillingDraft = {
   notes: string;
 };
 
-function billingTotalsByCurrency(records: BillingRecord[], kind: "paid" | "unpaid" | "firstLive", currentRate: number): string {
-  const totals = new Map<string, number>([["INR", 0]]);
+function billingTotalsByCurrency(
+  records: BillingRecord[],
+  kind: "paid" | "unpaid" | "firstLive",
+  currentRate: number,
+  displayCurrency: "INR" | "USD",
+): string {
+  let total = 0;
   for (const record of records) {
     if (record.transfer_only && kind !== "firstLive") continue;
     if (kind === "paid" && !record.current_week_paid) continue;
@@ -249,12 +254,15 @@ function billingTotalsByCurrency(records: BillingRecord[], kind: "paid" | "unpai
     const rate = kind === "paid"
       ? record.current_week_usd_to_inr
       : kind === "firstLive" ? record.first_live_usd_to_inr : null;
-    const rupeeAmount = record.currency === "USD"
-      ? amount * (rate || currentRate)
-      : amount;
-    totals.set("INR", (totals.get("INR") || 0) + rupeeAmount);
+    if (record.currency === displayCurrency) {
+      total += amount;
+    } else if (displayCurrency === "INR") {
+      total += amount * (rate || currentRate);
+    } else {
+      total += amount / (rate || currentRate);
+    }
   }
-  return `₹ ${(totals.get("INR") || 0).toFixed(2)}`;
+  return `${displayCurrency === "INR" ? "₹" : "$"} ${total.toFixed(2)}`;
 }
 
 type PlayConsoleStatus = {
@@ -633,6 +641,7 @@ export default function Home() {
   const [billingAppIds, setBillingAppIds] = useState<number[]>([]);
   const [billingAdding, setBillingAdding] = useState(false);
   const [billingSummary, setBillingSummary] = useState<BillingSummary | null>(null);
+  const [billingTotalCurrency, setBillingTotalCurrency] = useState<"INR" | "USD">("INR");
   const [billingDrafts, setBillingDrafts] = useState<Partial<Record<number, BillingDraft>>>({});
   const [billingSavingId, setBillingSavingId] = useState<number | null>(null);
   const [billingPaymentId, setBillingPaymentId] = useState<number | null>(null);
@@ -3021,12 +3030,19 @@ export default function Home() {
             )}
 
             {billingSummary && (
-              <div className="billingSummaryGrid">
-                <div className="billingSummaryCard"><small>Apps in billing</small><strong>{billingSummary.app_count}</strong></div>
-                <div className="billingSummaryCard paidSummary"><small>Paid this week · {billingSummary.paid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "paid", billingSummary.usd_to_inr_rate)}</strong></div>
-                <div className="billingSummaryCard dueSummary"><small>Unpaid this week · {billingSummary.unpaid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "unpaid", billingSummary.usd_to_inr_rate)}</strong></div>
-                <div className="billingSummaryCard liveSummary"><small>First live paid · {billingSummary.first_live_paid_count}</small><strong>{billingTotalsByCurrency(billingRecords, "firstLive", billingSummary.usd_to_inr_rate)}</strong></div>
-              </div>
+              <>
+                <div className="billingTotalsCurrency" role="group" aria-label="Billing total currency">
+                  <span>Show totals in</span>
+                  <button type="button" className={billingTotalCurrency === "INR" ? "active" : ""} aria-pressed={billingTotalCurrency === "INR"} onClick={() => setBillingTotalCurrency("INR")}>₹ INR</button>
+                  <button type="button" className={billingTotalCurrency === "USD" ? "active" : ""} aria-pressed={billingTotalCurrency === "USD"} onClick={() => setBillingTotalCurrency("USD")}>$ USD</button>
+                </div>
+                <div className="billingSummaryGrid">
+                  <div className="billingSummaryCard"><small>Apps in billing</small><strong>{billingSummary.app_count}</strong></div>
+                  <div className="billingSummaryCard paidSummary"><small>Paid this week · {billingSummary.paid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "paid", billingSummary.usd_to_inr_rate, billingTotalCurrency)}</strong></div>
+                  <div className="billingSummaryCard dueSummary"><small>Unpaid this week · {billingSummary.unpaid_this_week_count}</small><strong>{billingTotalsByCurrency(billingRecords, "unpaid", billingSummary.usd_to_inr_rate, billingTotalCurrency)}</strong></div>
+                  <div className="billingSummaryCard liveSummary"><small>First live paid · {billingSummary.first_live_paid_count}</small><strong>{billingTotalsByCurrency(billingRecords, "firstLive", billingSummary.usd_to_inr_rate, billingTotalCurrency)}</strong></div>
+                </div>
+              </>
             )}
 
             {billingRecords.length === 0 ? (
