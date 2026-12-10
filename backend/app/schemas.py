@@ -36,6 +36,7 @@ class BillingProfileUpdate(BaseModel):
 
     client_name: str | None = Field(default=None, max_length=255)
     live_date: date | None = None
+    transfer_only: bool | None = None
     weekly_amount: float | None = Field(default=None, ge=0)
     first_live_paid_amount: float | None = Field(default=None, ge=0)
     first_live_paid: bool = False
@@ -73,13 +74,14 @@ class BillingRecordRead(BaseModel):
     configured: bool = False
     client_name: str | None = None
     live_date: date | None = None
+    transfer_only: bool = False
     weekly_amount: float | None = None
     first_live_paid_amount: float | None = None
     first_live_paid: bool = False
     first_live_paid_on: date | None = None
     currency: str = "USD"
     notes: str | None = None
-    current_week_start: date
+    current_week_start: date | None
     current_week_paid: bool = False
     current_week_amount: float = 0
     current_week_paid_on: date | None = None

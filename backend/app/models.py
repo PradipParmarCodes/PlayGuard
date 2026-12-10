@@ -1,5 +1,5 @@
 from datetime import date, datetime, timezone
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
@@ -52,6 +52,7 @@ class ClientBillingProfile(Base):
     )
     client_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     live_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    transfer_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     weekly_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     first_live_paid_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     first_live_paid: Mapped[bool] = mapped_column(Boolean, default=False)

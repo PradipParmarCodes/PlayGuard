@@ -548,9 +548,12 @@ def _billing_record(
     today: date | None = None,
 ) -> BillingRecordRead:
     today = today or _billing_today()
+    transfer_only = bool(profile and profile.transfer_only)
     payments = list(profile.payments) if profile is not None else []
-    current_payment = next((item for item in payments if item.week_start == week_start), None)
-    if current_payment is None and profile is not None and profile.live_date is not None:
+    current_payment = None
+    if not transfer_only:
+        current_payment = next((item for item in payments if item.week_start == week_start), None)
+    if not transfer_only and current_payment is None and profile is not None and profile.live_date is not None:
         # Carry forward a payment marked under the previous shared calendar-week
         # scheme when its paid date falls within this app's current live-date cycle.
         legacy_week_start = _calendar_week_start(today)
@@ -568,13 +571,14 @@ def _billing_record(
         configured=profile is not None,
         client_name=profile.client_name if profile else None,
         live_date=profile.live_date if profile else None,
-        weekly_amount=profile.weekly_amount if profile else None,
+        transfer_only=transfer_only,
+        weekly_amount=profile.weekly_amount if profile and not transfer_only else None,
         first_live_paid_amount=profile.first_live_paid_amount if profile else None,
         first_live_paid=bool(profile and profile.first_live_paid),
         first_live_paid_on=profile.first_live_paid_on if profile else None,
         currency=profile.currency if profile else "USD",
         notes=profile.notes if profile else None,
-        current_week_start=week_start,
+        current_week_start=None if transfer_only else week_start,
         current_week_paid=bool(current_payment and current_payment.paid),
         current_week_amount=current_payment.amount if current_payment else 0,
         current_week_paid_on=current_payment.paid_on if current_payment else None,
@@ -763,8 +767,9 @@ def billing_summary(
 ):
     """Return separate weekly and first-live payment totals for billed apps."""
     records = list_billing(current_user, db)
-    paid_week = [item for item in records if item.current_week_paid]
-    unpaid_week = [item for item in records if not item.current_week_paid]
+    weekly_records = [item for item in records if not item.transfer_only]
+    paid_week = [item for item in weekly_records if item.current_week_paid]
+    unpaid_week = [item for item in weekly_records if not item.current_week_paid]
     first_paid = [item for item in records if item.first_live_paid]
     return BillingSummaryRead(
         app_count=len(records),
@@ -786,7 +791,7 @@ def update_billing_profile(
 ):
     """Create or update the client note attached to an application."""
     require_master(current_user)
-    application = db.get(Application, app_id)
+    application = db.get(Application, app_id, with_for_update=True)
     if application is None:
         raise HTTPException(status_code=404, detail="Application not found.")
     profile = db.scalar(
@@ -797,7 +802,9 @@ def update_billing_profile(
         db.add(profile)
     profile.client_name = payload.client_name.strip() if payload.client_name else None
     profile.live_date = payload.live_date
-    profile.weekly_amount = payload.weekly_amount
+    if payload.transfer_only is not None:
+        profile.transfer_only = payload.transfer_only
+    profile.weekly_amount = None if profile.transfer_only else payload.weekly_amount
     profile.first_live_paid_amount = payload.first_live_paid_amount
     profile.first_live_paid = payload.first_live_paid
     profile.first_live_paid_on = payload.first_live_paid_on if payload.first_live_paid else None
@@ -817,7 +824,7 @@ def update_billing_payment(
 ):
     """Mark a client's selected week paid or unpaid and keep the payment note."""
     require_master(current_user)
-    application = db.get(Application, app_id)
+    application = db.get(Application, app_id, with_for_update=True)
     if application is None:
         raise HTTPException(status_code=404, detail="Application not found.")
     profile = db.scalar(
@@ -831,6 +838,8 @@ def update_billing_payment(
         )
         db.add(profile)
         db.flush()
+    if profile.transfer_only:
+        raise HTTPException(status_code=409, detail="Transfer-only apps have no weekly rent.")
     payment = db.scalar(
         select(ClientPayment).where(
             ClientPayment.billing_profile_id == profile.id,

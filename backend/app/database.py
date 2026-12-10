@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from app.config import settings
 
@@ -51,6 +51,11 @@ def ensure_schema() -> None:
                     conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN IF NOT EXISTS first_live_paid_amount FLOAT"))
                     conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN IF NOT EXISTS first_live_paid BOOLEAN NOT NULL DEFAULT FALSE"))
                     conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN IF NOT EXISTS first_live_paid_on DATE"))
+                    conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN IF NOT EXISTS transfer_only BOOLEAN NOT NULL DEFAULT FALSE"))
+                elif engine.dialect.name == "sqlite":
+                    columns = inspect(conn).get_columns("client_billing_profiles")
+                    if not any(column["name"] == "transfer_only" for column in columns):
+                        conn.execute(text("ALTER TABLE client_billing_profiles ADD COLUMN transfer_only BOOLEAN NOT NULL DEFAULT FALSE"))
         finally:
             if engine.dialect.name == "postgresql":
                 conn.execute(text("SELECT pg_advisory_unlock(381947205)"))

@@ -2662,6 +2662,7 @@ html, body { background: var(--security-canvas); }
 .clientAccessEditor > button { justify-self: start; }
 .billingAddForm { display: grid; grid-template-columns: minmax(180px, 320px) minmax(0, 1fr) auto; align-items: end; gap: 10px; margin: 0 0 16px; padding: 12px; border: 1px solid #cfe4df; border-radius: 12px; background: #f2fbf8; }
 #billing-add-form > .empty { margin-bottom: 12px; }
+.billingAddClient { display: grid; gap: 8px; min-width: 0; }
 .billingClientSelect { display: grid; gap: 6px; min-width: 0; color: #345d60; font-size: 13px; font-weight: 800; }
 .billingClientSelect .input { width: 100%; }
 .billingAppPicker { min-width: 0; margin: 0; padding: 8px 10px; border: 1px solid #cde1db; border-radius: 12px; }
