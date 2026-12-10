@@ -762,6 +762,7 @@ export default function Home() {
   async function handleAddBillingApps(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const clientName = billingClientName.trim();
+    if (billingAdding) return;
     if (!clientName || billingAppIds.length === 0) {
       setNotice({ kind: "warn", title: "Select a client and at least one app" });
       return;
@@ -770,19 +771,25 @@ export default function Home() {
     const selectedCount = billingAppIds.length;
     try {
       for (const appId of billingAppIds) {
-        await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${appId}`, {
+        const saved = await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${appId}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ client_name: clientName, live_date: null, weekly_amount: null, first_live_paid_amount: null, first_live_paid: false, first_live_paid_on: null, currency: "USD", notes: null }),
         });
+        setBillingAppIds((ids) => ids.filter((id) => id !== appId));
+        setBillingRecords((records) => [...records.filter((record) => record.application_id !== appId), saved]);
       }
-      setBillingAppIds([]);
-      await loadBilling();
+      setBillingClientName("");
       setShowBillingAppAdd(false);
+      await loadBilling();
       setNotice({ kind: "success", title: `${selectedCount} app(s) added to ${clientName}` });
     } catch (e) {
-      await loadBilling();
-      setNotice({ kind: "error", title: "Could not add every app", detail: e instanceof Error ? e.message : "Unknown error" });
+      setNotice({
+        kind: "error",
+        title: "Could not finish updating billing",
+        detail: e instanceof Error ? e.message : "Unknown error",
+      });
+      await loadBilling().catch(() => {});
     } finally {
       setBillingAdding(false);
     }
@@ -865,21 +872,20 @@ export default function Home() {
 
   async function handleToggleFirstLivePayment(record: BillingRecord) {
     if (currentUser?.role !== "master_admin") return;
-    const draft = billingDrafts[record.application_id];
     setBillingSavingId(record.application_id);
     try {
       await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${record.application_id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          client_name: draft?.client_name.trim() || record.client_name || null,
-          live_date: draft?.live_date || record.live_date || null,
-          weekly_amount: draft?.weekly_amount === "" ? null : Number(draft?.weekly_amount ?? record.weekly_amount ?? 0),
-          first_live_paid_amount: draft?.first_live_paid_amount === "" ? null : Number(draft?.first_live_paid_amount ?? record.first_live_paid_amount ?? 0),
+          client_name: record.client_name,
+          live_date: record.live_date,
+          weekly_amount: record.weekly_amount,
+          first_live_paid_amount: record.first_live_paid_amount,
           first_live_paid: !record.first_live_paid,
           first_live_paid_on: !record.first_live_paid ? new Date().toISOString().slice(0, 10) : null,
-          currency: draft?.currency.trim().toUpperCase() || record.currency || "USD",
-          notes: draft?.notes.trim() || record.notes || null,
+          currency: record.currency || "USD",
+          notes: record.notes,
         }),
       });
       await loadBilling();
@@ -892,7 +898,6 @@ export default function Home() {
 
   async function handleTogglePayment(record: BillingRecord) {
     if (currentUser?.role !== "master_admin") return;
-    const draft = billingDrafts[record.application_id];
     setBillingPaymentId(record.application_id);
     try {
       await apiFetchJson<BillingRecord>(`/api/v1/billing/apps/${record.application_id}/payment`, {
@@ -900,7 +905,7 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           week_start: record.current_week_start,
-          amount: record.current_week_amount || Number(draft?.weekly_amount || record.weekly_amount || 0),
+          amount: record.current_week_amount || record.weekly_amount || 0,
           paid: !record.current_week_paid,
           paid_on: !record.current_week_paid ? new Date().toISOString().slice(0, 10) : null,
           note: record.current_week_note || null,
@@ -1138,7 +1143,7 @@ export default function Home() {
   }, [authReady, currentUser]);
 
   useEffect(() => {
-    if (activeTab === "settings" && currentUser?.role === "master_admin") {
+    if ((activeTab === "settings" || activeTab === "billing") && currentUser?.role === "master_admin") {
       void loadAdminUsers();
     }
     if (activeTab === "billing" && currentUser) {
@@ -1762,6 +1767,22 @@ export default function Home() {
     if (alertColorFilter === "all") return alerts;
     return alerts.filter((a) => a.risk_level === alertColorFilter);
   }, [alerts, alertColorFilter]);
+
+  const canManageBilling = currentUser?.role === "master_admin";
+  const billingActionPending = billingAdding || billingSavingId !== null || billingPaymentId !== null;
+  const billingClientOptions = [...new Set([
+    ...adminUsers.filter((user) => user.role !== "master_admin").map((user) => user.display_name),
+    ...billingRecords.flatMap((record) => record.client_name ? [record.client_name] : []),
+  ])];
+  const billedAppIds = new Set(billingRecords.map((record) => record.application_id));
+  const billableApps = apps.filter((app) => !billedAppIds.has(app.id));
+  const billingGroups = new Map<string, BillingRecord[]>();
+  for (const record of billingRecords) {
+    const client = record.client_name || "Unassigned";
+    const group = billingGroups.get(client);
+    if (group) group.push(record);
+    else billingGroups.set(client, [record]);
+  }
 
   const navItems: { id: NavTab; icon: string; label: string; badge?: string | number; badgeCls?: string }[] = [
     { id: "overview", icon: "⌂", label: "Command center" },
@@ -2948,27 +2969,57 @@ export default function Home() {
                 <h3>Client billing</h3>
                 <p>Each app has its own 7-day payment cycle, starting from its live date.</p>
               </div>
-              <div className="panelActions">
-                <span className="billingWeekBadge">Each app follows its live date</span>
-                {currentUser.role === "master_admin" && <button type="button" className="btn btnPrimary btnSm" onClick={() => setShowBillingAppAdd((open) => !open)}>{showBillingAppAdd ? "Cancel" : "Add apps to client"}</button>}
-              </div>
+              {canManageBilling && (
+                <button
+                  type="button"
+                  className={`btn btnSm ${showBillingAppAdd ? "btnSecondary" : "btnPrimary"}`}
+                  aria-expanded={showBillingAppAdd}
+                  aria-controls="billing-add-form"
+                  disabled={billingAdding}
+                  onClick={() => {
+                    if (showBillingAppAdd) {
+                      setBillingClientName("");
+                      setBillingAppIds([]);
+                    }
+                    setShowBillingAppAdd(!showBillingAppAdd);
+                  }}
+                >
+                  {showBillingAppAdd ? "Cancel add" : <><span aria-hidden="true">+</span> Add apps to client</>}
+                </button>
+              )}
             </div>
 
-            {currentUser.role === "master_admin" && showBillingAppAdd && <form className="billingAddForm" onSubmit={(event) => void handleAddBillingApps(event)}>
-              <div className="billingAddHeader"><h4>Add apps to a client</h4><span>One client can have multiple apps.</span></div>
-              <label className="billingClientSelect">Client
-                <input className="input" list="billing-clients" value={billingClientName} onChange={(event) => setBillingClientName(event.target.value)} placeholder="Select or type client name" required />
-                <datalist id="billing-clients">{adminUsers.filter((user) => user.role !== "master_admin").map((user) => <option key={user.id} value={user.display_name} />)}{[...new Set(billingRecords.map((record) => record.client_name).filter(Boolean))].map((name) => <option key={name} value={name ?? ""} />)}</datalist>
-              </label>
-              <fieldset className="billingAppPicker"><legend>Apps to add</legend><div className="clientAppOptions">
-                {apps.filter((app) => !billingRecords.some((record) => record.application_id === app.id)).map((app) => <label className="clientAppOption" key={app.id}>
-                  <input type="checkbox" checked={billingAppIds.includes(app.id)} onChange={(event) => setBillingAppIds((ids) => event.target.checked ? [...ids, app.id] : ids.filter((id) => id !== app.id))} />
-                  <span className="clientAppName">{app.display_name || app.package_name}</span>
-                </label>)}
-                {apps.every((app) => billingRecords.some((record) => record.application_id === app.id)) && <span>All connected apps are already in billing.</span>}
-              </div></fieldset>
-              <button className="btn btnPrimary" type="submit" disabled={billingAdding || billingAppIds.length === 0}>{billingAdding ? "Adding…" : `Add ${billingAppIds.length || "selected"} app(s)`}</button>
-            </form>}
+            {canManageBilling && (
+              <div id="billing-add-form" hidden={!showBillingAppAdd}>
+                {showBillingAppAdd && (billableApps.length > 0 || billingAdding ? (
+                  <form className="billingAddForm" onSubmit={(event) => void handleAddBillingApps(event)}>
+                    <label className="billingClientSelect">
+                      Client
+                      <input className="input" list="billing-clients" value={billingClientName} onChange={(event) => setBillingClientName(event.target.value)} placeholder="Select or type client name" maxLength={255} required autoFocus disabled={billingAdding} />
+                      <datalist id="billing-clients">
+                        {billingClientOptions.map((name) => <option key={name} value={name} />)}
+                      </datalist>
+                    </label>
+                    <fieldset className="billingAppPicker" disabled={billingAdding}>
+                      <legend>Apps to add</legend>
+                      <div className="clientAppOptions">
+                        {billableApps.map((app) => (
+                          <label className="clientAppOption" key={app.id}>
+                            <input type="checkbox" checked={billingAppIds.includes(app.id)} onChange={(event) => setBillingAppIds((ids) => event.target.checked ? [...ids, app.id] : ids.filter((id) => id !== app.id))} />
+                            <span className="clientAppName">{app.display_name || app.package_name}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </fieldset>
+                    <button className="btn btnPrimary btnSm" type="submit" disabled={billingAdding || !billingClientName.trim() || billingAppIds.length === 0}>
+                      {billingAdding ? "Adding…" : billingAppIds.length === 1 ? "Add 1 app" : billingAppIds.length ? `Add ${billingAppIds.length} apps` : "Add selected apps"}
+                    </button>
+                  </form>
+                ) : (
+                  <div className="empty">{apps.length ? "All connected apps are already in billing." : "Connect an app before adding it to billing."}</div>
+                ))}
+              </div>
+            )}
 
             {billingSummary && (
               <div className="billingSummaryGrid">
@@ -2980,82 +3031,107 @@ export default function Home() {
             )}
 
             {billingRecords.length === 0 ? (
-              <div className="empty">No apps in billing yet. Select “Add apps to client” to get started.</div>
+              <div className="empty">No apps in billing yet.</div>
             ) : (
               <div className="billingClientGroups">
-                {[...new Set(billingRecords.map((record) => record.client_name || "Unassigned"))].map((clientName) => <section className="billingClientGroup" key={clientName}>
-                  <div className="billingClientGroupHead"><h4>{clientName}</h4><span>{billingRecords.filter((record) => (record.client_name || "Unassigned") === clientName).length} apps</span></div>
-                  <div className="billingGrid">{billingRecords.filter((record) => (record.client_name || "Unassigned") === clientName).map((record) => {
-                  const draft = billingDrafts[record.application_id] ?? {
-                    client_name: record.client_name ?? "",
-                    live_date: record.live_date ?? "",
-                    weekly_amount: record.weekly_amount == null ? "" : String(record.weekly_amount),
-                    first_live_paid_amount: record.first_live_paid_amount == null ? "" : String(record.first_live_paid_amount),
-                    currency: record.currency || "USD",
-                    notes: record.notes ?? "",
-                  };
-                  const isEditing = editingBillingAppIds.includes(record.application_id);
-                  return (
-                    <article className="billingCard" key={record.application_id}>
-                      <div className="billingCardHead">
-                        <div>
-                          <span className="billingAppIcon">{(record.app_name || record.package_name).slice(0, 1).toUpperCase()}</span>
-                          <div>
-                            <h4>{record.app_name || record.package_name}</h4>
-                            <small>{record.package_name}</small>
-                          </div>
-                        </div>
-                        <span className={`billingStatus ${record.current_week_paid ? "paid" : "unpaid"}`}>
-                          {record.current_week_paid ? "✓ Paid this week" : "! Payment due"}
-                        </span>
-                      </div>
+                {[...billingGroups].map(([clientName, records]) => (
+                  <section className="billingClientGroup" key={clientName}>
+                    <div className="billingClientGroupHead">
+                      <h4>{clientName}</h4>
+                      <span>{records.length} {records.length === 1 ? "app" : "apps"}</span>
+                    </div>
+                    <div className="billingGrid">
+                      {records.map((record) => {
+                        const draft = billingDrafts[record.application_id] ?? {
+                          client_name: record.client_name ?? "",
+                          live_date: record.live_date ?? "",
+                          weekly_amount: record.weekly_amount == null ? "" : String(record.weekly_amount),
+                          first_live_paid_amount: record.first_live_paid_amount == null ? "" : String(record.first_live_paid_amount),
+                          currency: record.currency || "USD",
+                          notes: record.notes ?? "",
+                        };
+                        const isEditing = canManageBilling && editingBillingAppIds.includes(record.application_id);
+                        const currency = record.currency || "USD";
+                        return (
+                          <article className="billingCard" key={record.application_id}>
+                            <div className="billingCardHead">
+                              <div>
+                                <span className="billingAppIcon">{(record.app_name || record.package_name).slice(0, 1).toUpperCase()}</span>
+                                <div>
+                                  <h5>{record.app_name || record.package_name}</h5>
+                                  <small>{record.package_name}</small>
+                                </div>
+                              </div>
+                              <span className={`billingStatus ${record.current_week_paid ? "paid" : "unpaid"}`}>
+                                {record.current_week_paid ? "✓ Paid this week" : "! Payment due"}
+                              </span>
+                            </div>
 
-                      {isEditing ? <div className="billingFields">
-                        <label>Client name<input className="input" value={draft.client_name} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "client_name", e.target.value)} placeholder="Client or company" /></label>
-                        <label>Live date<input className="input" type="date" value={draft.live_date} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "live_date", e.target.value)} /></label>
-                        <label>Weekly amount<input className="input" type="number" min="0" step="0.01" value={draft.weekly_amount} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "weekly_amount", e.target.value)} placeholder="0.00" /></label>
-                        <label>First live paid<input className="input" type="number" min="0" step="0.01" value={draft.first_live_paid_amount} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "first_live_paid_amount", e.target.value)} placeholder="0.00" /></label>
-                        <label>Currency<input className="input" maxLength={8} value={draft.currency} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "currency", e.target.value)} placeholder="USD" /></label>
-                      </div> : <div className="billingInfoGrid">
-                        <div><span>Client</span><strong>{record.client_name || "Unassigned"}</strong></div>
-                        <div><span>Live date</span><strong>{record.live_date || "Not set"}</strong></div>
-                        <div><span>This week starts</span><strong>{record.current_week_start}</strong></div>
-                        <div><span>Weekly amount</span><strong>{record.weekly_amount == null ? "Not set" : `${record.currency} ${record.weekly_amount.toFixed(2)}`}</strong></div>
-                        <div><span>First live payment</span><strong>{record.first_live_paid_amount == null ? "Not set" : `${record.currency} ${record.first_live_paid_amount.toFixed(2)}${record.first_live_paid ? " · Paid" : ""}`}</strong></div>
-                        <div><span>Currency</span><strong>{record.currency || "USD"}</strong></div>
-                        <div className="billingInfoNotes"><span>Notes</span><strong>{record.notes || "No notes"}</strong></div>
-                      </div>}
-
-                      {isEditing && <label className="billingNotesField">Notes<textarea className="input" rows={3} value={draft.notes} disabled={currentUser.role !== "master_admin"} onChange={(e) => updateBillingDraft(record.application_id, "notes", e.target.value)} placeholder="Client reminders, billing terms, contact notes..." /></label>}
-
-                      <div className="billingActions">
-                        {currentUser.role === "master_admin" && (isEditing ? <>
-                          <button type="button" className="btn btnGhost btnSm" disabled={billingSavingId === record.application_id} onClick={() => cancelBillingEdit(record)}>Cancel</button>
-                          <button type="button" className="btn btnPrimary btnSm" disabled={billingSavingId === record.application_id} onClick={() => void handleSaveBilling(record)}>{billingSavingId === record.application_id ? "Saving…" : "Save"}</button>
-                        </> : <button type="button" className="btn btnSecondary btnSm" onClick={() => setEditingBillingAppIds((ids) => ids.includes(record.application_id) ? ids : [...ids, record.application_id])}>Edit</button>)}
-                        <button type="button" className={`btn btnSm ${record.current_week_paid ? "btnGhost" : "btnPrimary"}`} disabled={currentUser.role !== "master_admin" || billingPaymentId === record.application_id} onClick={() => void handleTogglePayment(record)}>
-                          {billingPaymentId === record.application_id ? "Updating…" : record.current_week_paid ? "Mark unpaid" : "Mark paid"}
-                        </button>
-                        <button type="button" className={`btn btnSm ${record.first_live_paid ? "btnGhost" : "btnSecondary"}`} disabled={currentUser.role !== "master_admin" || billingSavingId === record.application_id} onClick={() => void handleToggleFirstLivePayment(record)}>
-                          {record.first_live_paid ? "First live paid ✓" : "Mark first live paid"}
-                        </button>
-                      </div>
-
-                      <div className="billingHistory">
-                        <strong>Recent weeks</strong>
-                        {record.recent_payments.length === 0 ? (
-                          <span>No payment history yet.</span>
-                        ) : (
-                          record.recent_payments.slice(0, 4).map((payment) => (
-                            <span key={payment.week_start} className={payment.paid ? "historyPaid" : "historyUnpaid"}>
-                              {payment.week_start} · {payment.paid ? `${record.currency} ${payment.amount.toFixed(2)} paid` : "unpaid"}
-                            </span>
-                          ))
-                        )}
-                      </div>
-                    </article>
-                  );
-                })}</div></section>)}
+                            {isEditing ? (
+                              <form className="billingEditForm" onSubmit={(event) => {
+                                event.preventDefault();
+                                if (!billingActionPending) void handleSaveBilling(record);
+                              }}>
+                                <fieldset className="billingFields" disabled={billingSavingId === record.application_id}>
+                                  <label>Client name<input className="input" value={draft.client_name} onChange={(e) => updateBillingDraft(record.application_id, "client_name", e.target.value)} placeholder="Client or company" autoFocus /></label>
+                                  <label>Live date<input className="input" type="date" value={draft.live_date} onChange={(e) => updateBillingDraft(record.application_id, "live_date", e.target.value)} /></label>
+                                  <label>Weekly amount<input className="input" type="number" min="0" step="any" value={draft.weekly_amount} onChange={(e) => updateBillingDraft(record.application_id, "weekly_amount", e.target.value)} placeholder="0.00" /></label>
+                                  <label>First live amount<input className="input" type="number" min="0" step="any" value={draft.first_live_paid_amount} onChange={(e) => updateBillingDraft(record.application_id, "first_live_paid_amount", e.target.value)} placeholder="0.00" /></label>
+                                  <label>Currency<input className="input" maxLength={8} value={draft.currency} onChange={(e) => updateBillingDraft(record.application_id, "currency", e.target.value)} placeholder="USD" /></label>
+                                  <label className="billingNotesField">Notes<textarea className="input" rows={3} value={draft.notes} onChange={(e) => updateBillingDraft(record.application_id, "notes", e.target.value)} placeholder="Client reminders or billing terms" /></label>
+                                </fieldset>
+                                <div className="billingActions">
+                                  <button type="button" className="btn btnGhost btnSm" disabled={billingSavingId === record.application_id} onClick={() => cancelBillingEdit(record)}>Cancel</button>
+                                  <button type="submit" className="btn btnPrimary btnSm" disabled={billingActionPending}>{billingSavingId === record.application_id ? "Saving…" : "Save"}</button>
+                                </div>
+                              </form>
+                            ) : (
+                              <>
+                                <dl className="billingInfoGrid">
+                                  <div><dt>Weekly amount</dt><dd>{record.weekly_amount == null ? "Not set" : `${currency} ${record.weekly_amount.toFixed(2)}`}</dd></div>
+                                  <div><dt>First live payment</dt><dd>
+                                    {record.first_live_paid_amount == null ? (record.first_live_paid ? "Paid" : "Not set") : `${currency} ${record.first_live_paid_amount.toFixed(2)}${record.first_live_paid ? " · Paid" : ""}`}
+                                  </dd></div>
+                                  <div><dt>Live date</dt><dd>{record.live_date || "Not set"}</dd></div>
+                                  <div><dt>Current week starts</dt><dd>{record.current_week_start}</dd></div>
+                                </dl>
+                                {record.notes && (
+                                  <details className="billingDetails">
+                                    <summary>Notes</summary>
+                                    <p className="billingNotes">{record.notes}</p>
+                                  </details>
+                                )}
+                                {record.recent_payments.length > 0 && (
+                                  <details className="billingDetails">
+                                    <summary>Recent payments</summary>
+                                    <ul className="billingHistory">
+                                      {record.recent_payments.slice(0, 4).map((payment) => (
+                                        <li key={payment.week_start} className={payment.paid ? "historyPaid" : "historyUnpaid"}>
+                                          {payment.week_start} · {payment.paid ? `${currency} ${payment.amount.toFixed(2)} paid` : "unpaid"}
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </details>
+                                )}
+                                {canManageBilling && (
+                                  <div className="billingActions">
+                                    <button type="button" className="btn btnSecondary btnSm" disabled={billingActionPending} onClick={() => setEditingBillingAppIds((ids) => [...ids, record.application_id])}>Edit</button>
+                                    <button type="button" className={`btn btnSm ${record.current_week_paid ? "btnGhost" : "btnPrimary"}`} disabled={billingActionPending} onClick={() => void handleTogglePayment(record)}>
+                                      {billingPaymentId === record.application_id ? "Updating…" : record.current_week_paid ? "Mark unpaid" : "Mark paid"}
+                                    </button>
+                                    <button type="button" className={`btn btnSm ${record.first_live_paid ? "btnGhost" : "btnSecondary"}`} disabled={billingActionPending} onClick={() => void handleToggleFirstLivePayment(record)}>
+                                      {record.first_live_paid ? "Mark first live unpaid" : "Mark first live paid"}
+                                    </button>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))}
               </div>
             )}
           </section>
